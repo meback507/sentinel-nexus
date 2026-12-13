@@ -1,0 +1,6 @@
+[project]
+name = "nexus-fix"
+version = "0.1.0"
+description = "Automated fix proposal, sandbox verification gate, and pull request creation"
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "nexus-llm", "nexus-detectors", "nexus-parse"]

@@ -1,0 +1,40 @@
+rules:
+  - id: nexus-js-innerhtml-xss
+    name: DOM XSS via innerHTML / dangerouslySetInnerHTML
+    pattern: '(dangerouslySetInnerHTML|\.innerHTML\s*=|document\.write\s*\()'
+    languages: [javascript, typescript]
+    severity: HIGH
+    cwe: CWE-79
+    description: Assigning unescaped HTML strings into DOM sinks enables Stored or Reflected Cross-Site Scripting.
+    remediation: Render plain text via textContent or sanitize HTML with DOMPurify before rendering.
+    tags: [owasp-top10-a03, xss]
+
+  - id: nexus-js-eval-rce
+    name: Dynamic Code Evaluation via eval / new Function
+    pattern: '\b(eval\s*\(|new\s+Function\s*\()'
+    languages: [javascript, typescript]
+    severity: CRITICAL
+    cwe: CWE-95
+    description: Dynamically evaluating strings permits arbitrary JavaScript execution when user input reaches the expression.
+    remediation: Replace eval/Function with safe JSON parsing or structured lookup dispatch tables.
+    tags: [owasp-top10-a03, injection]
+
+  - id: nexus-js-child-proc
+    name: OS Command Execution via child_process exec
+    pattern: '\b(exec|execSync)\s*\([^)]*(\$\{|\+)'
+    languages: [javascript, typescript]
+    severity: CRITICAL
+    cwe: CWE-78
+    description: Interpolating dynamic variables into child_process.exec permits shell command injection.
+    remediation: Use execFile/spawn with explicit argument arrays and shell=false.
+    tags: [owasp-top10-a03, cmdi]
+
+  - id: nexus-js-proto-pollution
+    name: Potential Prototype Pollution via Unsafe Merge
+    pattern: '(Object\.assign\s*\(\s*\{\}\s*,|\.__proto__|constructor\.prototype)'
+    languages: [javascript, typescript]
+    severity: HIGH
+    cwe: CWE-1321
+    description: Direct mutation or unchecked recursive merging into object prototypes allows privilege escalation and DoS.
+    remediation: Validate allowed property keys and reject `__proto__`, `constructor`, and `prototype`.
+    tags: [owasp-top10-a04, prototype-pollution]

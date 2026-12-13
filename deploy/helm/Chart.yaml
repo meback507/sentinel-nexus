@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sentinel-nexus
+description: ML-Guided AppSec Platform — API, Worker Pool, and Cartographer Workbench UI
+type: application
+version: 2.0.0
+appVersion: "2.0.0"

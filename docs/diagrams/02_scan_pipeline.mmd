@@ -1,0 +1,9 @@
+flowchart LR
+  A[S0 Ingest\nclone shallow, diff, detect langs] --> B[S1 Parse\ntree-sitter AST, Joern CPG]
+  B --> C[S2 Detect\nrules, taint, secrets, SCA, IaC, API]
+  C --> D[S3 Normalize + Fingerprint\nFinding schema]
+  D --> E[S4 Variant Engine\nstructural, semantic, embedding]
+  E --> F[S5 FP Reducer\nML score then LLM triage on code slice]
+  F --> G[S6 Risk + Forecast\nCVSS, EPSS, KEV, reachability, exposure]
+  G --> H[S7 Fix\nLLM patch then verify]
+  H --> I[S8 Publish\nUI, tickets, PR comments, SARIF]

@@ -1,0 +1,30 @@
+rules:
+  - id: nexus-go-exec-sh
+    name: Go Shell Command Injection via sh -c
+    pattern: 'exec\.Command\s*\(\s*["\x27](sh|bash)["\x27]\s*,\s*["\x27]-c["\x27]'
+    languages: [go]
+    severity: CRITICAL
+    cwe: CWE-78
+    description: Wrapping commands inside `sh -c` exposes shell metacharacters to command injection.
+    remediation: Call `exec.Command` directly with the executable path and discrete argument parameters.
+    tags: [owasp-top10-a03, cmdi]
+
+  - id: nexus-go-sqli-sprintf
+    name: Go SQL Injection via fmt.Sprintf
+    pattern: '\.(Query|Exec|QueryRow)\s*\(\s*fmt\.Sprintf\s*\('
+    languages: [go]
+    severity: CRITICAL
+    cwe: CWE-89
+    description: Formatting SQL statements dynamically with fmt.Sprintf introduces SQL injection vectors.
+    remediation: Pass query placeholders (`$1`, `?`) as discrete arguments to db.Query / db.Exec.
+    tags: [owasp-top10-a03, sqli]
+
+  - id: nexus-c-gets-overflow
+    name: Unbounded Buffer Operation in C/C++
+    pattern: '\b(gets|strcpy|sprintf|strcat)\s*\('
+    languages: [c, cpp]
+    severity: CRITICAL
+    cwe: CWE-120
+    description: Legacy unbounded C string functions do not verify destination buffer sizes.
+    remediation: Replace with size-bounded functions (`fgets`, `snprintf`, `strlcpy`).
+    tags: [owasp-top10-a03, memory-safety]

@@ -1,0 +1,40 @@
+rules:
+  - id: nexus-py-sqli-format
+    name: SQL Injection via Formatted Query String
+    pattern: '(execute|executemany)\s*\(\s*(f["\x27]|["\x27].*%s|\.format\()'
+    languages: [python]
+    severity: CRITICAL
+    cwe: CWE-89
+    description: Untrusted string interpolation directly inside SQL execution call.
+    remediation: Use parameterized queries (`cursor.execute("... WHERE id = ?", (val,))`).
+    tags: [owasp-top10-a03, sqli]
+
+  - id: nexus-py-cmd-shell-true
+    name: OS Command Injection via shell=True
+    pattern: 'subprocess\.(run|Popen|call|check_output)\s*\([^)]*shell\s*=\s*True'
+    languages: [python]
+    severity: HIGH
+    cwe: CWE-78
+    description: Executing subprocess with `shell=True` enables command injection if arguments are untrusted.
+    remediation: Pass an explicit argv list and set `shell=False`.
+    tags: [owasp-top10-a03, cmdi]
+
+  - id: nexus-py-unsafe-yaml
+    name: Unsafe YAML Deserialization
+    pattern: 'yaml\.load\s*\((?![^)]*SafeLoader)'
+    languages: [python]
+    severity: HIGH
+    cwe: CWE-502
+    description: Calling `yaml.load` without `SafeLoader` permits arbitrary object instantiation.
+    remediation: Replace with `yaml.safe_load(...)`.
+    tags: [owasp-top10-a08, deserialization]
+
+  - id: nexus-py-weak-hash
+    name: Weak Hash Algorithm (MD5 / SHA1)
+    pattern: 'hashlib\.(md5|sha1)\s*\('
+    languages: [python]
+    severity: MEDIUM
+    cwe: CWE-328
+    description: MD5 and SHA-1 are cryptographically broken for signatures or password storage.
+    remediation: Use SHA-256 or PBKDF2/Argon2id for secrets.
+    tags: [owasp-top10-a02, crypto]

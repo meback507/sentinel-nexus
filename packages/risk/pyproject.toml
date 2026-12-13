@@ -1,0 +1,6 @@
+[project]
+name = "nexus-risk"
+version = "0.1.0"
+description = "Risk scoring, CISA KEV / versioned EPSS intel sync, and incident forecasting"
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "requests>=2.31.0"]

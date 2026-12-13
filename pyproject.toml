@@ -1,0 +1,38 @@
+[project]
+name = "sentinel-nexus"
+version = "2.0.0"
+description = "Sentinel Nexus — AI-assisted Application Security Platform (monorepo workspace)"
+requires-python = ">=3.11"
+readme = "README.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [
+    ".",
+    "packages/core",
+    "packages/db",
+    "packages/ingest",
+    "packages/parse",
+    "packages/detectors",
+    "packages/rules",
+    "packages/variants",
+    "packages/ml",
+    "packages/llm",
+    "packages/risk",
+    "packages/fix",
+    "packages/integrations",
+    "packages/reports",
+    "apps/api",
+    "apps/worker",
+    "apps/cli",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+warn_return_any = true
+warn_unused_configs = true

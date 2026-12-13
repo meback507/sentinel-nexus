@@ -1,0 +1,22 @@
+flowchart LR
+  DEV[Developer]:::ext
+  SEC[Security engineer]:::ext
+  AUD[Auditor]:::ext
+  GIT[Git host]:::ext
+  LLM[LLM provider]:::ext
+  INT[Threat-intel feeds]:::ext
+  TRK[Ticketing / chat]:::ext
+  P((Sentinel Nexus\nAppSec platform))
+  DEV -- code push, PR, IDE scans --> P
+  P -- findings, fixes, PR comments --> DEV
+  SEC -- policies, rules, triage decisions --> P
+  P -- risk dashboards, alerts --> SEC
+  AUD -- evidence requests --> P
+  P -- compliance reports, attestations --> AUD
+  GIT -- repo contents, webhooks --> P
+  P -- PRs, status checks --> GIT
+  P -- redacted code slices, prompts --> LLM
+  LLM -- structured verdicts, patches --> P
+  INT -- CVE, EPSS, KEV, advisories --> P
+  P -- tickets, notifications --> TRK
+  classDef ext fill:#eef,stroke:#446;

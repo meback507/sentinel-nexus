@@ -1,0 +1,6 @@
+[project]
+name = "nexus-reports"
+version = "0.1.0"
+description = "SARIF, CycloneDX/SPDX/OpenVEX SBOM, compliance crosswalk, hash-chained audit, and exporters"
+requires-python = ">=3.11"
+dependencies = ["nexus-core"]

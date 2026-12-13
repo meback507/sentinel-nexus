@@ -1,0 +1,63 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --paper: #f2f5f4;
+  --surface: #ffffff;
+  --surface-subtle: #e7ecea;
+  --ink: #14201f;
+  --ink-muted: #5b6b69;
+  --border: #d5dedc;
+  --primary: #1f5c5a;
+  --primary-ink: #ffffff;
+  --signal-ai: #5b6bdf;
+  --sev-critical: #c73a22;
+  --sev-high: #d4691a;
+  --sev-medium: #b88a10;
+  --sev-low: #4f7f73;
+  --status-ok: #157f4b;
+}
+
+.dark {
+  --paper: #0f1514;
+  --surface: #161e1d;
+  --surface-subtle: #1d2826;
+  --ink: #e6eeec;
+  --ink-muted: #93a3a0;
+  --border: #26322f;
+  --primary: #4db6ac;
+  --primary-ink: #081513;
+  --signal-ai: #8e9bff;
+  --sev-critical: #ff6b52;
+  --sev-high: #f59a4b;
+  --sev-medium: #e3b93c;
+  --sev-low: #7db5a6;
+  --status-ok: #32d583;
+}
+
+body {
+  background-color: var(--paper);
+  color: var(--ink);
+  line-height: 1.5;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+*:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

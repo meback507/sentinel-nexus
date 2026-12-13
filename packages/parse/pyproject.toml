@@ -1,0 +1,6 @@
+[project]
+name = "nexus-parse"
+version = "0.1.0"
+description = "AST parsing, symbol chunking, Joern CPG client, code slicing, and stable fingerprinting"
+requires-python = ">=3.11"
+dependencies = ["nexus-core"]

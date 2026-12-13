@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nexus-api"
+version = "2.0.0"
+description = "FastAPI v1 application, RBAC/RLS deps, and plugin endpoints for Sentinel Nexus"
+requires-python = ">=3.11"
+dependencies = [
+    "nexus-core>=2.0.0",
+    "nexus-db>=2.0.0",
+    "nexus-rules>=2.0.0",
+    "nexus-variants>=2.0.0",
+    "nexus-ml>=2.0.0",
+    "nexus-llm>=2.0.0",
+    "nexus-risk>=2.0.0",
+    "nexus-fix>=2.0.0",
+    "nexus-reports>=2.0.0",
+    "nexus-integrations>=2.0.0",
+    "nexus-worker>=2.0.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nexus_api*"]

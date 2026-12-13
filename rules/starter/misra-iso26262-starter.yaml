@@ -1,0 +1,20 @@
+rules:
+  - id: misra-c-21-6-stdio
+    name: "MISRA C:2012 Rule 21.6 — Unsafe Standard Library Input/Output"
+    pattern: '\b(gets|sprintf|vsprintf|strcpy|strcat)\s*\('
+    languages: [c, cpp]
+    severity: CRITICAL
+    cwe: CWE-120
+    description: Unbounded buffer copy or legacy stdio routine violates MISRA C:2012 & ISO-26262 ASIL-D memory safety.
+    remediation: Replace with bounded `snprintf` / `strncpy` or Safe C11 Bounds-Checking Interfaces.
+    tags: [misra-c-2012, iso-26262, safety-critical]
+
+  - id: misra-c-21-3-dynmem
+    name: "MISRA C:2012 Rule 21.3 — Dynamic Heap Allocation in Embedded Context"
+    pattern: '\b(malloc|calloc|realloc|free)\s*\('
+    languages: [c, cpp]
+    severity: HIGH
+    cwe: CWE-401
+    description: Dynamic heap allocation introduces non-deterministic fragmentation in ASIL-C/D safety code.
+    remediation: Use statically allocated memory pools determined at compile time.
+    tags: [misra-c-2012, iso-26262, autosar]

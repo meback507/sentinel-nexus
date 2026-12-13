@@ -1,0 +1,13 @@
+
+flowchart LR
+  H[Reviewer action:\nTP / FP / fixed / accepted risk] --> LBL[Label store]
+  INC[Incident or pentest\nlinked to finding] --> LBL
+  LBL --> FS[Feature snapshot\nat decision time]
+  FS --> TR[Training jobs\nFP model, forecast model, embedding fine-tune]
+  TR --> REG[(Model registry)]
+  REG --> SH[Shadow scoring\nparallel to active]
+  SH --> GATE{Beats active on\nholdout + safety checks?}
+  GATE -- yes --> PROMO[Promote]
+  GATE -- no --> KEEP[Keep active]
+  PROMO --> INF[Inference in pipeline]
+  INF --> H

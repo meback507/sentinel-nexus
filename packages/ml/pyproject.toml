@@ -1,0 +1,6 @@
+[project]
+name = "nexus-ml"
+version = "0.1.0"
+description = "False-positive ML classifier, calibrated triage, safety decision policy, and shadow/promotion registry"
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "nexus-parse", "nexus-llm"]

@@ -1,0 +1,53 @@
+flowchart TB
+  subgraph Clients
+    UI[Web UI - Next.js]
+    IDE[VS Code extension]
+    CLI[CLI / pre-commit]
+    VCS[Git host webhooks - GitHub/GitLab/Azure]
+  end
+  subgraph Edge
+    GW[API Gateway / Reverse proxy - TLS, rate limit]
+  end
+  subgraph Core[Core services - FastAPI]
+    AUTH[Auth + Policy - OIDC, RBAC, RLS]
+    API[REST + WebSocket API]
+    ORCH[Scan Orchestrator]
+    RULES[Rule Service - NL to rule, validation]
+    TRIAGE[Triage + Feedback Service]
+    RISK[Risk + Forecast Service]
+    FIX[Fix Service - patch, verify, PR]
+    INTEG[Integrations - tickets, chat, vault]
+    REPORT[Reports + Exporters - SARIF, SBOM, VEX, PDF]
+  end
+  subgraph Workers[Sandboxed workers - Celery]
+    ING[Ingest - clone, diff, language detect]
+    PARSE[Parse - tree-sitter, Joern CPG]
+    DET[Detectors - SAST, SCA, Secrets, IaC, Container, API]
+    VAR[Variant Engine]
+    FPR[FP Reducer - ML + LLM]
+    ML[ML Training + Inference]
+  end
+  subgraph Data
+    PG[(PostgreSQL + pgvector + RLS)]
+    RD[(Redis - queue, cache)]
+    S3[(MinIO / S3)]
+    MLF[(MLflow registry)]
+  end
+  subgraph External
+    LLM[LLM providers - cloud or local Ollama/vLLM]
+    INTEL[Threat intel - OSV, NVD, KEV, EPSS]
+    TRK[Jira / Linear / Slack / Vault]
+  end
+  Clients --> GW --> API
+  API --> AUTH
+  API --> ORCH --> RD --> Workers
+  Workers --> PG
+  Workers --> S3
+  ML --> MLF
+  FPR --> LLM
+  FIX --> LLM
+  RULES --> LLM
+  RISK --> INTEL
+  INTEG --> TRK
+  VCS --> GW
+  API --> PG

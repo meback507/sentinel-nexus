@@ -1,0 +1,6 @@
+[project]
+name = "nexus-ingest"
+version = "0.1.0"
+description = "Hardened repository ingestion, diffing, language detection, and Git attribution"
+requires-python = ">=3.11"
+dependencies = ["nexus-core"]

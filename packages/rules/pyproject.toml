@@ -1,0 +1,6 @@
+[project]
+name = "nexus-rules"
+version = "0.1.0"
+description = "Nexus rule schema, Semgrep YAML compiler, validation harness, NL rule generator, and open rule catalog"
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "nexus-llm", "nexus-reports", "pyyaml>=6.0.1"]

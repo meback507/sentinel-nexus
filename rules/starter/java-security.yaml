@@ -1,0 +1,30 @@
+rules:
+  - id: nexus-java-sqli-statement
+    name: Java SQL Injection via Statement Concatenation
+    pattern: '(executeQuery|executeUpdate|createStatement)\s*\([^)]*\+'
+    languages: [java]
+    severity: CRITICAL
+    cwe: CWE-89
+    description: Concatenating variables into JDBC Statement queries allows arbitrary SQL injection.
+    remediation: Use PreparedStatement with parameterized `?` placeholders.
+    tags: [owasp-top10-a03, sqli]
+
+  - id: nexus-java-deser-ois
+    name: Unsafe Java ObjectInputStream Deserialization
+    pattern: '\bnew\s+ObjectInputStream\s*\('
+    languages: [java]
+    severity: HIGH
+    cwe: CWE-502
+    description: Unfiltered ObjectInputStream deserialization of untrusted byte streams leads to gadget-chain RCE.
+    remediation: Use ObjectInputFilter allowlists or structured JSON/Protobuf serialization.
+    tags: [owasp-top10-a08, deserialization]
+
+  - id: nexus-java-xxe-dbf
+    name: XML External Entity (XXE) Risk in DocumentBuilderFactory
+    pattern: 'DocumentBuilderFactory\.newInstance\s*\(\)'
+    languages: [java]
+    severity: HIGH
+    cwe: CWE-611
+    description: Default XML parser factories permit DOCTYPE and external entity expansion without hardening.
+    remediation: Set `http://apache.org/xml/features/disallow-doctype-decl` to true on DocumentBuilderFactory.
+    tags: [owasp-top10-a05, xxe]

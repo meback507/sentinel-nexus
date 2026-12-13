@@ -1,0 +1,26 @@
+flowchart LR
+  SRC[(Cloned workspace\nread-only)] --> AST[4.1 Parse AST\ntree-sitter]
+  SRC --> CPG[4.2 Build CPG\nJoern]
+  AST --> RUL[4.3 Rule matching]
+  CPG --> TNT[4.4 Taint / dataflow]
+  SRC --> SCA[4.5 SCA + reachability]
+  SRC --> SEC[4.6 Secrets + IaC + API]
+  RUL --> NORM[4.7 Normalize + fingerprint]
+  TNT --> NORM
+  SCA --> NORM
+  SEC --> NORM
+  NORM --> FND[(Findings)]
+  FND --> SF[5.1 Structural fingerprint]
+  FND --> SS[5.2 Semantic flow signature]
+  FND --> EM[5.3 Embedding + ANN search]
+  SF --> VM[5.4 Variant scorer]
+  SS --> VM
+  EM --> VM
+  VM --> FND
+  FND --> FE[6.1 Feature builder]
+  CPG --> SL[6.2 Code slicer]
+  FE --> CL[6.3 FP classifier\nLightGBM, calibrated]
+  SL --> LT[6.4 LLM triage\nstructured verdict]
+  CL --> DEC[6.5 Decision policy\nsuppress, keep, ask human]
+  LT --> DEC
+  DEC --> FND

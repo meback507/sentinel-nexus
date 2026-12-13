@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nexus-worker"
+version = "2.0.0"
+description = "S0-S8 async scan pipeline, Celery tasks, and threat-intel scheduler for Sentinel Nexus"
+requires-python = ">=3.11"
+dependencies = [
+    "nexus-core>=2.0.0",
+    "nexus-db>=2.0.0",
+    "nexus-ingest>=2.0.0",
+    "nexus-parse>=2.0.0",
+    "nexus-detectors>=2.0.0",
+    "nexus-rules>=2.0.0",
+    "nexus-variants>=2.0.0",
+    "nexus-ml>=2.0.0",
+    "nexus-llm>=2.0.0",
+    "nexus-risk>=2.0.0",
+    "nexus-fix>=2.0.0",
+    "nexus-reports>=2.0.0",
+    "nexus-integrations>=2.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nexus_worker*"]

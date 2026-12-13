@@ -1,0 +1,197 @@
+"""Isolated Plugin Endpoints: ThreatGate, Compliance, SBOM Drift, Runtime (DAST/RASP/Playground/AttackPath), Copilot, Audit."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel
+
+from nexus_api.deps import get_current_actor, get_store, require_action
+from nexus_core.models import LLMPolicy
+from nexus_db.rls import ActorContext, AuthorizationPolicy
+from nexus_db.sqlite_store import SentinelDB
+from nexus_detectors.runtime_plugins import (
+    AppSecPlaygroundEngine,
+    AttackPathEngine,
+    DASTEngine,
+    rasp_engine,
+)
+from nexus_detectors.threatgate import ThreatEngine, compute_delta, generate_keypair, sign_payload, verify_payload
+from nexus_llm.copilot import SecurityCopilotEngine
+from nexus_llm.gateway import llm_gateway
+from nexus_reports.compliance import ComplianceFrameworkEngine
+from nexus_reports.sbom import SBOMDriftEngine, sbom_generator
+
+router = APIRouter(tags=["plugins"])
+
+
+class ThreatGateScanRequest(BaseModel):
+    file_path: str
+    code: str
+
+
+class ThreatGateVerifyRequest(BaseModel):
+    code: str
+    report_markdown: str
+    signature_hex: str
+    public_key_pem: str
+
+
+class CopilotChatRequest(BaseModel):
+    query: str
+    project_id: Optional[str] = None
+    llm_policy: str = "redacted"
+
+
+class DASTProbeRequest(BaseModel):
+    target_url: str
+
+
+class PlaygroundEvalRequest(BaseModel):
+    code: str
+    language: str = "python"
+
+
+class SBOMDriftRequest(BaseModel):
+    baseline_packages: List[Dict[str, Any]]
+    current_packages: List[Dict[str, Any]]
+
+
+@router.post("/threatgate/scan")
+def run_threatgate_scan(
+    req: ThreatGateScanRequest,
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict:
+    engine = ThreatEngine()
+    report = engine.evaluate_code(req.file_path, req.code)
+    md = engine.format_threat_model_markdown(req.file_path, report, req.code)
+    return {"report": report.model_dump(), "markdown": md}
+
+
+@router.post("/threatgate/keys")
+def create_threatgate_keypair(actor: ActorContext = Depends(require_action("projects:write"))) -> dict:
+    priv, pub = generate_keypair()
+    return {"private_key_pem": priv.decode("utf-8"), "public_key_pem": pub.decode("utf-8")}
+
+
+@router.post("/threatgate/verify")
+def verify_threatgate_seal(
+    req: ThreatGateVerifyRequest,
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict:
+    valid = verify_payload(req.code, req.report_markdown, req.signature_hex, req.public_key_pem.encode("utf-8"))
+    return {"verified": valid}
+
+
+@router.get("/compliance")
+def get_compliance_dashboard(
+    project_id: Optional[str] = Query(default=None),
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=project_id))
+    return ComplianceFrameworkEngine.evaluate_compliance(findings)
+
+
+@router.get("/sbom")
+def generate_project_sbom(
+    project_id: Optional[str] = Query(default=None),
+    format: str = Query(default="cyclonedx"),
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=project_id))
+    sca_findings = [f for f in findings if str(f.get("type") or "").lower() == "sca" or f.get("package_name")]
+    components = [
+        {
+            "name": f.get("package_name"),
+            "version": f.get("installed_version") or "unknown",
+            "ecosystem": f.get("language") or "pypi",
+            "license": f.get("license") or "MIT",
+            "direct": True,
+        }
+        for f in sca_findings
+        if f.get("package_name")
+    ] or None
+    pname = project_id or "nexus-portfolio"
+    fmt = (format or "cyclonedx").strip().lower()
+    if fmt == "spdx":
+        return sbom_generator.generate_spdx(project_name=pname, components=components, findings=sca_findings)
+    if fmt == "openvex":
+        return sbom_generator.generate_openvex(project_name=pname, findings=sca_findings)
+    return sbom_generator.generate_cyclonedx(project_name=pname, components=components, findings=sca_findings)
+
+
+@router.post("/sbom/drift")
+def compute_sbom_drift(
+    req: SBOMDriftRequest,
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict:
+    return SBOMDriftEngine().calculate_drift(req.baseline_packages, req.current_packages)
+
+
+@router.post("/runtime/dast")
+def run_dast_probe(
+    req: DASTProbeRequest,
+    actor: ActorContext = Depends(require_action("scans:trigger")),
+) -> dict:
+    return DASTEngine().scan_target(req.target_url)
+
+
+@router.get("/runtime/rasp")
+def get_rasp_telemetry(actor: ActorContext = Depends(get_current_actor)) -> dict:
+    return rasp_engine.get_telemetry()
+
+
+@router.get("/runtime/attack-path")
+def get_attack_paths(
+    project_id: Optional[str] = Query(default=None),
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=project_id))
+    return AttackPathEngine.build_graph(findings)
+
+
+@router.post("/runtime/playground")
+def eval_playground(
+    req: PlaygroundEvalRequest,
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict:
+    return AppSecPlaygroundEngine.evaluate_snippet(req.code, language=req.language)
+
+
+@router.post("/copilot/chat")
+def copilot_chat(
+    req: CopilotChatRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=req.project_id))
+    scans = store.list_scans(project_id=req.project_id)
+    latest_scan = scans[0] if scans else None
+    try:
+        policy = LLMPolicy(req.llm_policy)
+    except ValueError:
+        policy = LLMPolicy.LOCAL_ONLY
+    copilot = SecurityCopilotEngine(llm_gateway=llm_gateway, llm_policy=policy)
+    return copilot.chat(req.query, findings=findings, scan_stats=latest_scan)
+
+
+@router.get("/audit")
+def list_audit_logs(
+    limit: int = Query(default=200, ge=1, le=1000),
+    actor: ActorContext = Depends(require_action("audit:read")),
+    store: SentinelDB = Depends(get_store),
+) -> list[dict]:
+    return store.list_audit_logs(org_id=actor.org_id, limit=limit)
+
+
+@router.get("/audit/verify")
+def verify_audit_chain(
+    actor: ActorContext = Depends(require_action("audit:read")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    valid, count = store.verify_audit_chain(org_id=actor.org_id)
+    return {"valid": valid, "entries_verified": count, "org_id": actor.org_id}

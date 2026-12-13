@@ -1,0 +1,33 @@
+FROM python:3.12-slim AS builder
+
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc git && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels -r requirements.txt
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH="/app/packages/core:/app/packages/db:/app/packages/ingest:/app/packages/parse:/app/packages/detectors:/app/packages/rules:/app/packages/variants:/app/packages/ml:/app/packages/llm:/app/packages/risk:/app/packages/fix:/app/packages/integrations:/app/packages/reports:/app/apps/api:/app/apps/worker:/app"
+
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 nexus \
+    && useradd --uid 10001 --gid nexus --shell /usr/sbin/nologin --create-home nexus
+
+WORKDIR /app
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
+
+COPY packages ./packages
+COPY apps/api ./apps/api
+COPY apps/worker ./apps/worker
+COPY rules ./rules
+COPY deploy/docker-entrypoint.sh /usr/local/bin/nexus-entrypoint.sh
+RUN chmod +x /usr/local/bin/nexus-entrypoint.sh && chown -R nexus:nexus /app
+
+USER 10001:10001
+EXPOSE 8000
+
+ENTRYPOINT ["/usr/local/bin/nexus-entrypoint.sh"]
+CMD ["uvicorn", "nexus_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

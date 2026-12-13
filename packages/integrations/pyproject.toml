@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nexus-integrations"
+version = "2.0.0"
+description = "External integrations (Jira, Linear, Zammad, signed webhooks, Vault envelope crypto, CI quality gates) for Sentinel Nexus"
+requires-python = ">=3.11"
+dependencies = [
+    "nexus-core>=2.0.0",
+    "nexus-db>=2.0.0",
+    "requests>=2.31",
+    "cryptography>=42.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nexus_integrations*"]

@@ -1,0 +1,6 @@
+[project]
+name = "nexus-variants"
+version = "0.1.0"
+description = "Three-tier Variant Engine (structural, semantic flow, embeddings) and rule induction"
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "nexus-parse", "nexus-llm", "nexus-rules"]

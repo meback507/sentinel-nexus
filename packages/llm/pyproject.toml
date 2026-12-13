@@ -1,0 +1,6 @@
+[project]
+name = "nexus-llm"
+version = "0.1.0"
+description = "Single LLM Gateway with secret redaction, budgets, caching, schema validation, and versioned prompts"
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "requests>=2.31.0", "pyyaml>=6.0.1"]

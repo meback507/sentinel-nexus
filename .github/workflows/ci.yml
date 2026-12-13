@@ -1,0 +1,41 @@
+name: Sentinel Nexus CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  backend-and-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt pytest ruff
+      - name: Lint with Ruff
+        run: ruff check packages apps eval tests
+      - name: Run unit, RLS, ML, and API v1 tests
+        env:
+          SENTINEL_DB_PATH: /tmp/ci_nexus_test.db
+          NEXUS_DISABLE_SCHEDULER: "true"
+        run: pytest tests/ -v
+      - name: Run seeded benchmark eval harness
+        run: |
+          PYTHONPATH="packages/core:packages/db:packages/ingest:packages/parse:packages/detectors:packages/rules:packages/variants:packages/ml:packages/llm:packages/risk:packages/fix:packages/integrations:packages/reports:." python -m eval.harness
+
+  web-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install & typecheck Next.js Workbench
+        working-directory: apps/web
+        run: |
+          npm ci || npm install
+          npm run typecheck

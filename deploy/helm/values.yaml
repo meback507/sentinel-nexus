@@ -1,0 +1,16 @@
+replicaCount:
+  api: 2
+  worker: 2
+  web: 2
+
+image:
+  api: ghcr.io/sentinel-nexus/api:2.0.0
+  worker: ghcr.io/sentinel-nexus/worker:2.0.0
+  web: ghcr.io/sentinel-nexus/web:2.0.0
+
+env:
+  appEnv: production
+  corsOrigins: "https://nexus.example.com"
+
+secrets:
+  existingSecretName: nexus-runtime-secrets

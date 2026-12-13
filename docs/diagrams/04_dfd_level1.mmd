@@ -1,0 +1,61 @@
+flowchart TB
+  U[Users]:::ext
+  G[Git host]:::ext
+  L[LLM provider]:::ext
+  I[Threat intel]:::ext
+  T[Ticketing]:::ext
+
+  P1((1.0 Authenticate\nand authorize))
+  P2((2.0 Manage projects\nand policies))
+  P3((3.0 Ingest and parse\nsource))
+  P4((4.0 Detect\nvulnerabilities))
+  P5((5.0 Variant\nmatching))
+  P6((6.0 Reduce false\npositives))
+  P7((7.0 Score risk\nand forecast))
+  P8((8.0 Generate and\nverify fixes))
+  P9((9.0 Report, notify,\nintegrate))
+  P10((10.0 Learn from\nfeedback))
+
+  D1[(D1 Users, roles,\nmemberships)]
+  D2[(D2 Projects, policies,\nrules)]
+  D3[(D3 Findings,\nfingerprints)]
+  D4[(D4 Code vectors\nand patterns)]
+  D5[(D5 Threat intel\ncache)]
+  D6[(D6 Model registry\nand training sets)]
+  D7[(D7 Audit log)]
+  D8[(D8 Artifacts: SBOM,\nreports, CPG)]
+
+  U --> P1 --> D1
+  P1 --> D7
+  U --> P2 --> D2
+  G --> P3
+  D2 --> P3
+  P3 --> D8
+  P3 --> P4
+  D2 --> P4
+  P4 --> D3
+  D3 --> P5
+  D4 <--> P5
+  P5 --> D3
+  D3 --> P6
+  P6 <--> L
+  D6 --> P6
+  P6 --> D3
+  I --> D5 --> P7
+  D3 --> P7
+  D6 --> P7
+  P7 --> D3
+  D3 --> P8
+  P8 <--> L
+  P8 --> G
+  D3 --> P9
+  P9 --> T
+  P9 --> D8
+  P9 --> U
+  U -- triage actions --> P10
+  P10 --> D6
+  P10 --> D4
+  P10 --> D3
+  P2 --> D7
+  P9 --> D7
+  classDef ext fill:#eef,stroke:#446;

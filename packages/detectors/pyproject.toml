@@ -1,0 +1,6 @@
+[project]
+name = "nexus-detectors"
+version = "0.1.0"
+description = "Unified Detector protocol plugins (SAST, SCA, Secrets, IaC, Container, API, LLM Guard, ThreatGate, Runtime Plugins)"
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "nexus-parse", "nexus-rules", "nexus-risk", "nexus-reports", "cryptography>=42.0.0", "pyyaml>=6.0.1", "requests>=2.31.0"]
