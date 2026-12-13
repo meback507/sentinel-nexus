@@ -311,6 +311,89 @@ class DefaultLLMGateway:
 
         raise RuntimeError(f"Unsupported LLM provider: {self.provider}")
 
+    def complete_stream(
+        self,
+        request: LLMRequest,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> LLMResponse:
+        """Execute LLM completion with SSE token streaming when a live provider/endpoint is configured."""
+        if request.llm_policy == LLMPolicy.NONE:
+            return LLMResponse(success=False, error="LLM usage blocked by project policy NONE.")
+
+        if self.provider in {"openai", "ollama", "vllm"} and (self.api_key or self.provider in _LOCAL_PROVIDERS):
+            if self.provider == "openai" and (
+                not self.api_key or self.api_key.startswith("sk-test") or "mock" in self.api_key.lower()
+            ):
+                resp = self.complete(request)
+                if on_token and resp.raw_text:
+                    on_token(resp.raw_text)
+                return resp
+
+            red = SecretRedactor.redact(request.user_prompt) if self.redact_secrets else None
+            u_prompt = red.redacted_text if red else request.user_prompt
+            url = (
+                self.endpoint_url
+                or (
+                    "http://127.0.0.1:11434/v1/chat/completions"
+                    if self.provider in _LOCAL_PROVIDERS
+                    else "https://api.openai.com/v1/chat/completions"
+                )
+            )
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            try:
+                resp_http = _safe_post(
+                    url,
+                    headers=headers,
+                    json={
+                        "model": self.model,
+                        "messages": [
+                            {"role": "system", "content": request.system_prompt},
+                            {"role": "user", "content": u_prompt},
+                        ],
+                        "stream": True,
+                        "temperature": request.temperature,
+                        "max_tokens": request.max_tokens,
+                    },
+                    stream=True,
+                    timeout=20,
+                )
+                if resp_http.status_code == 200:
+                    chunks: list[str] = []
+                    for raw_line in resp_http.iter_lines(decode_unicode=True):
+                        if not raw_line or not raw_line.startswith("data:"):
+                            continue
+                        data_str = raw_line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_str)
+                            delta = ((ev.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                            if delta:
+                                chunks.append(delta)
+                                if on_token:
+                                    on_token(delta)
+                        except Exception:
+                            continue
+                    full_txt = "".join(chunks)
+                    if red and red.placeholder_map:
+                        full_txt = SecretRedactor.restore(full_txt, red.placeholder_map)
+                    return LLMResponse(
+                        success=True,
+                        raw_text=full_txt,
+                        redacted_count=red.redacted_count if red else 0,
+                        provider=self.provider,
+                        model=self.model,
+                    )
+            except Exception as exc:
+                logger.warning("Streaming fallback to non-streaming complete(): %s", exc)
+
+        fallback = self.complete(request)
+        if on_token and fallback.raw_text:
+            on_token(fallback.raw_text)
+        return fallback
+
 
 class LLMService:
     """Backward-compatible helper facade migrated from backend/integrations/llm_service.py."""

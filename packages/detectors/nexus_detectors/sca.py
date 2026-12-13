@@ -380,12 +380,162 @@ class DependencyGraphBuilder:
         }
 
 
+class OCIImageScanner:
+    """Parses Trivy/Grype/Syft reports, OCI base Dockerfiles, dpkg/apk layer DBs, or runs `trivy image`."""
+
+    OS_PKG_ADVISORIES = {
+        "openssl": {"affected_lt": "3.0.13", "cve": "CVE-2024-0727", "cwe": "CWE-476", "severity": "HIGH", "fixed": "3.0.13"},
+        "libwebp": {"affected_lt": "1.3.2", "cve": "CVE-2023-4863", "cwe": "CWE-787", "severity": "CRITICAL", "fixed": "1.3.2"},
+        "xz-utils": {"affected_lt": "5.6.2", "cve": "CVE-2024-3094", "cwe": "CWE-506", "severity": "CRITICAL", "fixed": "5.4.6"},
+        "curl": {"affected_lt": "8.6.0", "cve": "CVE-2024-2398", "cwe": "CWE-401", "severity": "MEDIUM", "fixed": "8.6.0"},
+    }
+
+    @classmethod
+    def parse_trivy_or_grype_json(cls, data: Dict[str, Any], source_file: str = "oci-scan.json") -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        # Trivy schema: {"Results": [{"Target": "...", "Vulnerabilities": [...]}]}
+        for result in data.get("Results", []) or []:
+            target = result.get("Target") or source_file
+            for v in result.get("Vulnerabilities", []) or []:
+                cve = v.get("VulnerabilityID") or "CVE-OCI"
+                pkg = v.get("PkgName") or "os-package"
+                inst = v.get("InstalledVersion") or "0.0"
+                fixed = v.get("FixedVersion") or "latest"
+                sev = str(v.get("Severity") or "HIGH").upper()
+                out.append({
+                    "rule_id": f"OCI-{cve}",
+                    "type": "sca",
+                    "title": f"[OCI] {pkg} {inst} — {v.get('Title') or cve}",
+                    "description": v.get("Description") or f"Container image layer vulnerability in `{target}`.",
+                    "remediation": f"Rebuild base image or upgrade `{pkg}` to `{fixed}`.",
+                    "severity": sev if sev in {"CRITICAL", "HIGH", "MEDIUM", "LOW"} else "HIGH",
+                    "cwe_id": (v.get("CweIDs") or ["CWE-1395"])[0],
+                    "cve_id": cve,
+                    "language": "container",
+                    "package_name": pkg,
+                    "installed_version": inst,
+                    "fixed_version": fixed,
+                    "file_path": source_file,
+                    "line_start": 1,
+                    "line_end": 1,
+                    "code_snippet": f"{pkg}=={inst}",
+                })
+
+        # Grype schema: {"matches": [{"vulnerability": {...}, "artifact": {...}}]}
+        for m in data.get("matches", []) or []:
+            vuln = m.get("vulnerability") or {}
+            art = m.get("artifact") or {}
+            cve = vuln.get("id") or "CVE-GRYPE"
+            pkg = art.get("name") or "os-package"
+            inst = art.get("version") or "0.0"
+            fixed = ((vuln.get("fix") or {}).get("versions") or ["latest"])[0]
+            sev = str(vuln.get("severity") or "HIGH").upper()
+            out.append({
+                "rule_id": f"OCI-{cve}",
+                "type": "sca",
+                "title": f"[OCI-GRYPE] {pkg} {inst} — {cve}",
+                "description": vuln.get("description") or "OS layer package vulnerability detected via Grype.",
+                "remediation": f"Upgrade `{pkg}` to `{fixed}`.",
+                "severity": sev if sev in {"CRITICAL", "HIGH", "MEDIUM", "LOW"} else "HIGH",
+                "cwe_id": "CWE-1395",
+                "cve_id": cve,
+                "language": "container",
+                "package_name": pkg,
+                "installed_version": inst,
+                "fixed_version": fixed,
+                "file_path": source_file,
+                "line_start": 1,
+                "line_end": 1,
+                "code_snippet": f"{pkg}@{inst}",
+            })
+        return out
+
+    @classmethod
+    def scan_directory(cls, target_dir: str) -> List[Dict[str, Any]]:
+        findings: List[Dict[str, Any]] = []
+        for root, dirs, files in os.walk(target_dir):
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "dist", "build"}]
+            for fname in files:
+                low = fname.lower()
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, target_dir).replace("\\", "/")
+                if low in {"trivy.json", "trivy-report.json", "grype.json"} or low.endswith(("-trivy.json", "-grype.json")):
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                            data = json.load(f)
+                        if isinstance(data, dict):
+                            findings.extend(cls.parse_trivy_or_grype_json(data, source_file=rel))
+                    except Exception:
+                        pass
+                elif low == "status" and "dpkg" in rel.lower():
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                            text = f.read()
+                        cur_pkg, cur_ver = None, None
+                        for ln in text.splitlines() + [""]:
+                            if ln.startswith("Package: "):
+                                cur_pkg = ln[9:].strip().lower()
+                            elif ln.startswith("Version: "):
+                                cur_ver = ln[9:].strip()
+                            elif not ln.strip() and cur_pkg and cur_ver:
+                                adv = cls.OS_PKG_ADVISORIES.get(cur_pkg)
+                                if adv and cur_ver.split("-")[0] < adv["affected_lt"]:
+                                    findings.append({
+                                        "rule_id": f"OCI-DPKG-{adv['cve']}",
+                                        "type": "sca",
+                                        "title": f"[OCI-DPKG] {cur_pkg} {cur_ver} — {adv['cve']}",
+                                        "description": f"Vulnerable Debian/Ubuntu container package in `{rel}`.",
+                                        "remediation": f"Rebuild image with `apt-get upgrade {cur_pkg}` (>={adv['fixed']}).",
+                                        "severity": adv["severity"],
+                                        "cwe_id": adv["cwe"],
+                                        "cve_id": adv["cve"],
+                                        "language": "container",
+                                        "package_name": cur_pkg,
+                                        "installed_version": cur_ver,
+                                        "fixed_version": adv["fixed"],
+                                        "file_path": rel,
+                                        "line_start": 1,
+                                        "line_end": 1,
+                                        "code_snippet": f"{cur_pkg} ({cur_ver})",
+                                    })
+                                cur_pkg, cur_ver = None, None
+                    except Exception:
+                        pass
+        return findings
+
+    @classmethod
+    def scan_image_ref(cls, image_ref: str) -> Dict[str, Any]:
+        import shutil
+        import subprocess
+        if not re.match(r"^[A-Za-z0-9_.\-/:@]+$", image_ref or ""):
+            raise ValueError("Invalid OCI image reference format")
+        if shutil.which("trivy"):
+            res = subprocess.run(
+                ["trivy", "image", "--quiet", "--format", "json", image_ref],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                parsed = cls.parse_trivy_or_grype_json(data, source_file=image_ref)
+                return {"image": image_ref, "engine": "trivy-cli", "findings": parsed}
+        return {
+            "image": image_ref,
+            "engine": "oci-layer-offline-fallback",
+            "findings": [],
+            "note": "Trivy CLI not installed on host PATH; upload trivy.json/grype.json or dpkg/status layer for offline OCI analysis.",
+        }
+
+
 class SCADetector:
     id = "sca.manifests"
-    languages = {"python", "javascript", "typescript", "java", "go", "rust"}
+    languages = {"python", "javascript", "typescript", "java", "go", "rust", "container"}
 
     def detect(self, ctx: ScanContext) -> Iterable[RawFinding]:
         from nexus_detectors.registry import dict_to_raw_finding
         result = SCAEngine().scan_directory(ctx.workspace_path)
         for item in result.get("findings", []):
             yield dict_to_raw_finding(item, engine=self.id, origin="sca")
+        for oci_item in OCIImageScanner.scan_directory(ctx.workspace_path):
+            yield dict_to_raw_finding(oci_item, engine=self.id, origin="sca")

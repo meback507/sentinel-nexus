@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import uuid
 from typing import Callable, List, Optional
@@ -66,6 +67,63 @@ def apply_unified_diff_lines(original_text: str, unified_diff: str) -> str:
 
     trailing_nl = "\n" if original_text.endswith("\n") else ""
     return "\n".join(result) + trailing_nl
+
+
+def run_sandbox_tests_in_container_or_local(
+    sandbox_dir: str,
+    *,
+    use_docker: bool = False,
+    timeout_s: int = 30,
+) -> tuple[bool, str]:
+    """Run workspace test suite inside `--network=none` Docker container (or isolated local subprocess fallback)."""
+    has_py_tests = any(
+        fname.startswith("test_") or fname.endswith("_test.py")
+        for _, _, files in os.walk(sandbox_dir)
+        for fname in files
+    )
+    has_pkg_json = os.path.isfile(os.path.join(sandbox_dir, "package.json"))
+
+    if not has_py_tests and not has_pkg_json:
+        return True, "no_project_tests_found"
+
+    if use_docker and shutil.which("docker"):
+        if has_py_tests:
+            cmd = [
+                "docker", "run", "--rm", "--network=none",
+                "--memory=512m", "--cpus=1",
+                "-v", f"{os.path.abspath(sandbox_dir)}:/work",
+                "-w", "/work",
+                os.getenv("NEXUS_SANDBOX_PY_IMAGE", "python:3.12-slim"),
+                "pytest", "-q",
+            ]
+        else:
+            cmd = [
+                "docker", "run", "--rm", "--network=none",
+                "-v", f"{os.path.abspath(sandbox_dir)}:/work",
+                "-w", "/work",
+                os.getenv("NEXUS_SANDBOX_NODE_IMAGE", "node:22-alpine"),
+                "npm", "test", "--", "--watchAll=false",
+            ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            return res.returncode == 0, f"docker_sandbox:{res.returncode}"
+        except Exception as exc:
+            return False, f"docker_sandbox_error:{exc}"
+
+    if has_py_tests:
+        import sys
+        try:
+            res = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q"],
+                cwd=sandbox_dir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            return res.returncode == 0, f"local_pytest:{res.returncode}"
+        except Exception as exc:
+            return False, f"local_pytest_error:{exc}"
+    return True, "skipped_node_no_docker"
 
 
 class NexusFixer:
@@ -259,6 +317,10 @@ class NexusFixer:
             tests_status: str = "not_run"
             if self.test_runner is not None:
                 tests_ok = bool(self.test_runner(sandbox_dir))
+                tests_status = "passed" if tests_ok else "failed"
+            elif bool(ctx.metadata.get("run_sandbox_tests")) or os.getenv("NEXUS_SANDBOX_RUN_TESTS", "").lower() == "true":
+                use_docker = bool(ctx.metadata.get("use_docker_sandbox")) or os.getenv("NEXUS_USE_DOCKER_SANDBOX", "").lower() == "true"
+                tests_ok, _run_msg = run_sandbox_tests_in_container_or_local(sandbox_dir, use_docker=use_docker)
                 tests_status = "passed" if tests_ok else "failed"
             else:
                 tests_ok = True

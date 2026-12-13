@@ -37,6 +37,7 @@ const NAV_ITEMS = [
   { href: "/supply-chain", label: "Supply chain", icon: Box },
   { href: "/fixes", label: "Fixes & PRs", icon: Wrench },
   { href: "/compliance", label: "Compliance", icon: ShieldCheck },
+  { href: "/scorecard", label: "Scorecard", icon: Activity },
   { href: "/integrations", label: "Integrations", icon: Plug },
   { href: "/models", label: "Models", icon: Cpu },
   { href: "/audit", label: "Audit log", icon: FileText },

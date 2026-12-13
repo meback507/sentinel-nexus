@@ -65,6 +65,11 @@ class RuntimeTelemetryRequest(BaseModel):
     source: str = "opentelemetry"
 
 
+class OCIImageScanRequest(BaseModel):
+    image_ref: str
+    trivy_json: Optional[Dict[str, Any]] = None
+
+
 @router.post("/threatgate/scan")
 def run_threatgate_scan(
     req: ThreatGateScanRequest,
@@ -247,3 +252,17 @@ def verify_audit_chain(
 ) -> dict:
     valid, count = store.verify_audit_chain(org_id=actor.org_id)
     return {"valid": valid, "entries_verified": count, "org_id": actor.org_id}
+
+
+@router.post("/sca/oci/scan")
+def scan_oci_container_image(
+    req: OCIImageScanRequest,
+    actor: ActorContext = Depends(require_action("scans:trigger")),
+) -> dict:
+    from nexus_detectors.sca import OCIImageScanner
+
+    if req.trivy_json is not None:
+        parsed = OCIImageScanner.parse_trivy_or_grype_json(req.trivy_json, source_file=req.image_ref)
+        return {"image": req.image_ref, "engine": "oci-report-ingest", "findings_count": len(parsed), "findings": parsed}
+    res = OCIImageScanner.scan_image_ref(req.image_ref)
+    return {**res, "findings_count": len(res.get("findings", []))}

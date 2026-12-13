@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import hmac
+import json
 import os
-from typing import List, Optional
+import time
+from typing import Any, Dict, List, Optional
 
+import requests
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
@@ -46,10 +52,75 @@ class UpdateUserRequest(BaseModel):
 
 
 class OIDCCallbackRequest(BaseModel):
-    sub: str
-    email: str
+    sub: str = ""
+    email: str = ""
     username: Optional[str] = None
     issuer: str = ""
+    id_token: Optional[str] = None
+
+
+def _b64url_decode(seg: str) -> bytes:
+    pad = "=" * (-len(seg) % 4)
+    return base64.urlsafe_b64decode((seg + pad).encode("ascii"))
+
+
+def verify_oidc_id_token_jwks(
+    id_token: str,
+    *,
+    expected_issuer: str,
+    expected_audience: Optional[str] = None,
+    jwks_dict: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Cryptographically verify an OIDC RS256 ID token against JWKS keys (RFC 7517 / OIDC Core)."""
+    parts = (id_token or "").split(".")
+    if len(parts) != 3:
+        raise HTTPException(status_code=401, detail="Malformed OIDC ID token")
+    header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+    claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    signature = _b64url_decode(parts[2])
+    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+
+    if header.get("alg") != "RS256":
+        raise HTTPException(status_code=401, detail=f"Unsupported OIDC alg '{header.get('alg')}'; expected RS256")
+
+    jwks = jwks_dict
+    if not jwks and os.getenv("OIDC_JWKS_JSON"):
+        jwks = json.loads(os.environ["OIDC_JWKS_JSON"])
+    if not jwks:
+        well_known = f"{expected_issuer.rstrip('/')}/.well-known/openid-configuration"
+        try:
+            wk = requests.get(well_known, timeout=4.0).json()
+            jwks_uri = wk.get("jwks_uri")
+            if jwks_uri:
+                jwks = requests.get(jwks_uri, timeout=4.0).json()
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail=f"Failed fetching OIDC JWKS: {exc}")
+
+    keys = (jwks or {}).get("keys") or []
+    kid = header.get("kid")
+    matched = next((k for k in keys if (not kid or k.get("kid") == kid) and k.get("kty") == "RSA"), None)
+    if not matched:
+        raise HTTPException(status_code=401, detail="Matching RSA signing key not found in OIDC JWKS")
+
+    n_int = int.from_bytes(_b64url_decode(matched["n"]), "big")
+    e_int = int.from_bytes(_b64url_decode(matched["e"]), "big")
+    pub_key = rsa.RSAPublicNumbers(e_int, n_int).public_key()
+    try:
+        pub_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    except Exception:
+        raise HTTPException(status_code=401, detail="OIDC ID token cryptographic signature invalid")
+
+    iss = str(claims.get("iss") or "").rstrip("/")
+    if expected_issuer and iss != expected_issuer.rstrip("/"):
+        raise HTTPException(status_code=401, detail="OIDC token issuer mismatch")
+    if claims.get("exp") is not None and float(claims["exp"]) < time.time():
+        raise HTTPException(status_code=401, detail="OIDC token expired")
+    if expected_audience:
+        aud = claims.get("aud")
+        valid_aud = (aud == expected_audience) or (isinstance(aud, list) and expected_audience in aud)
+        if not valid_aud:
+            raise HTTPException(status_code=401, detail="OIDC token audience mismatch")
+    return claims
 
 
 @router.post("/login")
@@ -142,23 +213,55 @@ def get_oidc_config() -> dict:
 
 @router.post("/oidc/callback")
 def oidc_callback_exchange(req: OIDCCallbackRequest, store: SentinelDB = Depends(get_store)) -> dict:
-    """Bind verified OIDC subject to org user (auto-provisions least-privilege developer when configured)."""
+    """Bind verified OIDC subject (with JWKS RS256 ID-token signature verification when supplied/required) to org user."""
     s = get_settings()
     if not s.oidc_issuer or (req.issuer and req.issuer.rstrip("/") != s.oidc_issuer.rstrip("/")):
         raise HTTPException(status_code=403, detail="OIDC SSO is not configured or issuer mismatch")
-    user = store.get_user_by_email(req.email)
+
+    require_jwt = os.getenv("OIDC_REQUIRE_ID_TOKEN", "false").lower() == "true"
+    email = req.email
+    sub = req.sub
+    verified_jwks = False
+    if req.id_token:
+        claims = verify_oidc_id_token_jwks(
+            req.id_token,
+            expected_issuer=s.oidc_issuer,
+            expected_audience=s.oidc_client_id or None,
+        )
+        email = str(claims.get("email") or email)
+        sub = str(claims.get("sub") or sub)
+        verified_jwks = True
+    elif require_jwt:
+        raise HTTPException(status_code=401, detail="Cryptographically signed OIDC id_token is required")
+
+    if not email:
+        raise HTTPException(status_code=400, detail="Verified email required from OIDC claims")
+
+    user = store.get_user_by_email(email)
     if not user:
         import secrets as _secrets
 
-        uname = req.username or req.email.split("@", 1)[0]
+        uname = req.username or email.split("@", 1)[0]
         user = store.create_user(
             username=uname,
-            email=req.email,
+            email=email,
             password=_secrets.token_urlsafe(24),
             role="developer",
         )
     token = create_access_token(user)
-    return {"access_token": token, "token_type": "bearer", "user": {"id": user["id"], "username": user["username"], "role": user["role"]}}
+    store.append_audit_log(
+        event_type="auth.oidc_login",
+        user=user["username"],
+        user_id=user["id"],
+        org_id=user.get("org_id") or "org_default",
+        details={"sub": sub, "jwks_verified": verified_jwks},
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "jwks_verified": verified_jwks,
+        "user": {"id": user["id"], "username": user["username"], "role": user["role"]},
+    }
 
 
 @router.get("/users")

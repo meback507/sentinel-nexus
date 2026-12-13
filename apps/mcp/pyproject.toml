@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinel-nexus-mcp"
+version = "2.0.0"
+description = "Sentinel Nexus Model Context Protocol (MCP) Server for pre-write AI agent code & dependency verification."
+requires-python = ">=3.11"
+dependencies = ["nexus-core", "nexus-detectors", "nexus-parse", "nexus-fix"]
+
+[project.scripts]
+nexus-mcp = "nexus_mcp.server:main"

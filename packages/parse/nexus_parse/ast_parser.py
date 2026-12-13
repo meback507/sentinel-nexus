@@ -177,6 +177,61 @@ def _strip_comments(code: str, language: str) -> str:
     return no_line
 
 
+def tree_sitter_ast_available() -> bool:
+    """Return True if optional `tree_sitter` native parser package is installed."""
+    try:
+        import tree_sitter  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _normalize_tree_sitter_tokens(code: str, language: str) -> tuple[list[str], list[str]] | None:
+    """Attempt native Tree-sitter tokenization when tree_sitter + language bindings are installed."""
+    try:
+        import importlib
+        import tree_sitter  # type: ignore[import-not-found]
+
+        lang_mod_map = {
+            "javascript": "tree_sitter_javascript",
+            "typescript": "tree_sitter_typescript",
+            "java": "tree_sitter_java",
+            "go": "tree_sitter_go",
+            "c": "tree_sitter_c",
+            "cpp": "tree_sitter_cpp",
+        }
+        mod_name = lang_mod_map.get(language)
+        if not mod_name:
+            return None
+        mod = importlib.import_module(mod_name)
+        lang_ptr = mod.language() if hasattr(mod, "language") else None
+        if lang_ptr is None:
+            return None
+        parser = tree_sitter.Parser(tree_sitter.Language(lang_ptr))
+        tree = parser.parse(code.encode("utf-8", errors="ignore"))
+        tokens: list[str] = []
+        calls: list[str] = []
+        stack = [tree.root_node]
+        while stack:
+            cur = stack.pop()
+            if cur.type in {"identifier", "property_identifier"}:
+                txt = code.encode("utf-8", errors="ignore")[cur.start_byte:cur.end_byte].decode("utf-8", errors="ignore")
+                if txt in _CALL_KEEP:
+                    tokens.append(f"CALL:{txt}")
+                    calls.append(txt)
+                else:
+                    tokens.append("ID")
+            elif cur.type in {"string", "string_literal", "number", "integer"}:
+                tokens.append("LIT")
+            else:
+                tokens.append(cur.type)
+            for ch in reversed(cur.children):
+                stack.append(ch)
+        return tokens, list(dict.fromkeys(calls))
+    except Exception:
+        return None
+
+
 def normalize_ast_tokens(code: str, language: str = "python") -> tuple[list[str], list[str]]:
     """Normalizes source code into AST/syntactic tokens with identifiers -> ID and literals -> LIT."""
     if language == "python":
@@ -187,6 +242,10 @@ def normalize_ast_tokens(code: str, language: str = "python") -> tuple[list[str]
             return visitor.tokens, list(dict.fromkeys(visitor.calls))
         except SyntaxError:
             pass
+    else:
+        ts_res = _normalize_tree_sitter_tokens(code, language)
+        if ts_res is not None:
+            return ts_res
 
     cleaned = _strip_comments(code, language)
     tokens: list[str] = []

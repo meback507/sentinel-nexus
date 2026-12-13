@@ -80,11 +80,20 @@ services:
       JWT_SECRET: ${JWT_SECRET}
       KMS_MASTER_KEY: ${KMS_MASTER_KEY}
       MLFLOW_TRACKING_URI: http://mlflow:5000
+      JOERN_URL: http://joern:8080
+      NEXUS_EMBEDDING_PROVIDER: ${NEXUS_EMBEDDING_PROVIDER:-hashed_ast}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_started
+
+  joern:
+    image: ghcr.io/joernio/joern:latest
+    profiles: ["deep-cpg"]
+    command: ["joern", "--server", "--server-host", "0.0.0.0", "--server-port", "8080"]
+    ports:
+      - "8080:8080"
 
   web:
     image: node:22-alpine

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 from contextlib import contextmanager
-from typing import Iterator
+from pathlib import Path
+from typing import Any, Iterator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from nexus_core.settings import get_settings
-from nexus_db.models import Base
+from nexus_db.models import Base, CodeVector
 from nexus_db.rls import set_rls_context
 
 
@@ -73,3 +75,73 @@ def db_session(
         raise
     finally:
         session.close()
+
+
+def run_alembic_upgrade(database_url: str | None = None) -> str:
+    """Programmatically run Alembic `upgrade head` against PostgreSQL or SQLite."""
+    from alembic import command
+    from alembic.config import Config
+
+    pkg_dir = Path(__file__).resolve().parent
+    ini_path = pkg_dir / "alembic.ini"
+    cfg = Config(str(ini_path))
+    cfg.set_main_option("script_location", str(pkg_dir / "migrations"))
+    target_url = database_url or os.environ.get("DATABASE_URL") or get_settings().database_url
+    cfg.set_main_option("sqlalchemy.url", target_url)
+    prev_env = os.environ.get("DATABASE_URL")
+    if database_url is not None:
+        os.environ["DATABASE_URL"] = target_url
+    try:
+        command.upgrade(cfg, "head")
+    finally:
+        if database_url is not None:
+            if prev_env is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = prev_env
+    return target_url
+
+
+def search_similar_code_vectors(
+    session: Session,
+    *,
+    project_id: str,
+    query_vector: list[float],
+    top_k: int = 10,
+) -> list[dict[str, Any]]:
+    """Query similar code vectors using pgvector HNSW cosine distance (`<=>`) on Postgres or cosine fallback."""
+    dialect_name = session.bind.dialect.name if session.bind is not None else "sqlite"
+    if dialect_name == "postgresql" and query_vector:
+        vec_lit = "[" + ",".join(str(float(x)) for x in query_vector) + "]"
+        try:
+            rows = session.execute(
+                text(
+                    "SELECT id, file_path, symbol_name, ast_hash, snippet_preview, "
+                    "1 - (embedding <=> CAST(:qvec AS vector)) AS similarity "
+                    "FROM code_vectors WHERE project_id = :pid AND embedding IS NOT NULL "
+                    "ORDER BY embedding <=> CAST(:qvec AS vector) LIMIT :k"
+                ),
+                {"qvec": vec_lit, "pid": project_id, "k": top_k},
+            ).fetchall()
+            if rows:
+                return [dict(r._mapping) for r in rows]
+        except Exception:
+            pass
+
+    from nexus_variants.t3_embedding import cosine_similarity
+
+    all_rows = session.query(CodeVector).filter(CodeVector.project_id == project_id).all()
+    scored = []
+    for row in all_rows:
+        emb = row.embedding_json if isinstance(row.embedding_json, list) else json.loads(row.embedding_json or "[]")
+        sim = cosine_similarity(query_vector, emb)
+        scored.append({
+            "id": row.id,
+            "file_path": row.file_path,
+            "symbol_name": row.symbol_name,
+            "ast_hash": row.ast_hash,
+            "snippet_preview": row.snippet_preview,
+            "similarity": sim,
+        })
+    scored.sort(key=lambda r: float(r["similarity"]), reverse=True)
+    return scored[:top_k]

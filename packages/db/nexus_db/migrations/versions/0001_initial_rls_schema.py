@@ -25,6 +25,11 @@ def upgrade() -> None:
         op.execute("CREATE EXTENSION IF NOT EXISTS vector")
     Base.metadata.create_all(bind=bind)
     if bind.dialect.name == "postgresql":
+        op.execute("ALTER TABLE code_vectors ADD COLUMN IF NOT EXISTS embedding vector(768)")
+        op.execute(
+            "CREATE INDEX IF NOT EXISTS ix_code_vectors_embedding_hnsw "
+            "ON code_vectors USING hnsw (embedding vector_cosine_ops)"
+        )
         session = Session(bind=bind)
         apply_postgres_rls(session)
         session.flush()

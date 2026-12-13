@@ -25,6 +25,7 @@ pythonpath = [
     "apps/api",
     "apps/worker",
     "apps/cli",
+    "apps/mcp",
 ]
 
 [tool.ruff]

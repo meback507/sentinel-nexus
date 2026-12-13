@@ -219,3 +219,82 @@ def trigger_org_blast_sweep(
         actor=actor,
         store=store,
     )
+
+
+@router.get("/scorecard")
+def get_developer_security_scorecard(
+    project_id: Optional[str] = Query(default=None),
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    """Compute engineering security scorecard: MTTR, auto-fixed rate, SLA adherence & CWE micro-lessons."""
+    import datetime as _dt
+
+    findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=project_id))
+    total = len(findings)
+    mitigated = [f for f in findings if str(f.get("status") or "").lower() in {"mitigated", "fixed", "resolved"}]
+    auto_fixed = [f for f in mitigated if str(f.get("status") or "").lower() == "mitigated"]
+    open_items = [f for f in findings if str(f.get("status") or "open").lower() in {"open", "confirmed", "in_progress"}]
+
+    mttr_samples: list[float] = []
+    for f in mitigated:
+        fs = str(f.get("first_seen") or "")
+        ls = str(f.get("last_seen") or "")
+        try:
+            d1 = _dt.datetime.fromisoformat(fs.replace("Z", "+00:00"))
+            d2 = _dt.datetime.fromisoformat(ls.replace("Z", "+00:00"))
+            mttr_samples.append(max(0.5, (d2 - d1).total_seconds() / 3600.0))
+        except Exception:
+            continue
+    avg_mttr_hours = round(sum(mttr_samples) / len(mttr_samples), 1) if mttr_samples else 0.0
+
+    now = _dt.datetime.now(_dt.timezone.utc)
+    overdue = 0
+    for f in open_items:
+        sla = int(f.get("sla_days") or 30)
+        try:
+            seen = _dt.datetime.fromisoformat(str(f.get("first_seen") or "").replace("Z", "+00:00"))
+            if seen.tzinfo is None:
+                seen = seen.replace(tzinfo=_dt.timezone.utc)
+            if (now - seen).total_seconds() / 86400.0 > sla:
+                overdue += 1
+        except Exception:
+            pass
+    sla_compliance = round(((len(open_items) - overdue) / max(1, len(open_items))) * 100.0, 1) if open_items else 100.0
+    prevented_crit_high = sum(1 for f in mitigated if str(f.get("severity") or "").upper() in {"CRITICAL", "HIGH"})
+    auto_fix_rate = round((len(auto_fixed) / max(1, total)) * 100.0, 1) if total else 0.0
+
+    cwe_counts: dict[str, int] = {}
+    for f in open_items:
+        c = str(f.get("cwe_id") or "CWE-20")
+        cwe_counts[c] = cwe_counts.get(c, 0) + 1
+
+    lesson_catalog = {
+        "CWE-89": ("Parameterized SQL Binding", "Pass query placeholders (? / %s) with tuple arguments instead of f-strings or concatenation."),
+        "CWE-78": ("Safe Subprocess Invocation", "Pass explicit argv lists with shell=False and reject shell metacharacters."),
+        "CWE-798": ("Zero-Trust Secret Injection", "Move credentials out of source into Vault or short-lived OIDC/IAM tokens."),
+        "CWE-502": ("Safe Deserialization", "Replace pickle/yaml.load with json.loads or yaml.safe_load."),
+        "CWE-639": ("Object-Level Authorization", "Verify ownership against current authenticated caller before returning records."),
+    }
+    coaching = []
+    for cwe, cnt in sorted(cwe_counts.items(), key=lambda x: x[1], reverse=True)[:4]:
+        title, tip = lesson_catalog.get(cwe, ("Secure Input Validation", "Validate untrusted boundary data with strict schema typing."))
+        coaching.append({"cwe": cwe, "open_count": cnt, "lesson_title": title, "guidance": tip})
+
+    score = max(0.0, min(100.0, round(100.0 - (len(open_items) * 4.5) - (overdue * 8.0) + (prevented_crit_high * 3.0), 1)))
+    grade = "A+" if score >= 95 else "A" if score >= 85 else "B" if score >= 72 else "C" if score >= 55 else "D"
+
+    return {
+        "project_id": project_id or "portfolio",
+        "grade": grade,
+        "security_score": score,
+        "total_findings": total,
+        "mitigated_count": len(mitigated),
+        "auto_fixed_count": len(auto_fixed),
+        "auto_fix_velocity_pct": auto_fix_rate,
+        "prevented_critical_high": prevented_crit_high,
+        "mttr_hours": avg_mttr_hours,
+        "sla_compliance_pct": sla_compliance,
+        "overdue_open_count": overdue,
+        "coaching_lessons": coaching,
+    }

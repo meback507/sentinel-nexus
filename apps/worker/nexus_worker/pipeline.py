@@ -329,6 +329,37 @@ def run_scan_pipeline(
         enabled_detectors = _select_detectors_for_scan_type(scan_type)
         registry = default_registry()
         findings: List[Finding] = registry.run_all(ctx, enabled_ids=enabled_detectors)
+        if getattr(cpg_res, "flows", None) and (enabled_detectors is None or "sast.rules" in enabled_detectors):
+            cpg_raw = [
+                dict_to_raw_finding(
+                    {
+                        "rule_id": fl.get("rule_id", "CPG-XFILE"),
+                        "type": "sast",
+                        "title": fl.get("title", "Cross-File Interprocedural Taint Flow"),
+                        "description": " -> ".join(fl.get("flow_trace") or []),
+                        "remediation": f"Validate/sanitize argument passed into `{fl.get('callee_symbol')}()` across modules.",
+                        "severity": "HIGH",
+                        "cwe_id": fl.get("cwe", "CWE-20"),
+                        "language": fl.get("language", "python"),
+                        "file_path": fl.get("caller_file", "app.py"),
+                        "line_start": int(fl.get("caller_line", 1)),
+                        "line_end": int(fl.get("caller_line", 1)),
+                        "code_snippet": fl.get("source_snippet", ""),
+                        "analysis_depth": AnalysisDepth.DEEP_CPG.value,
+                        "details": fl,
+                    },
+                    engine="cpg.cross_file",
+                    origin="taint",
+                )
+                for fl in cpg_res.flows
+            ]
+            cpg_findings = registry.normalize_and_fingerprint(cpg_raw, ctx)
+            seen_init = {f.fingerprint for f in findings}
+            for cf in cpg_findings:
+                if cf.fingerprint not in seen_init:
+                    findings.append(cf)
+                    seen_init.add(cf.fingerprint)
+
         extra_rule_findings = _scan_learned_and_custom_rules(db, project_id, target_dir, ctx)
         if extra_rule_findings:
             seen_fps = {f.fingerprint for f in findings}
