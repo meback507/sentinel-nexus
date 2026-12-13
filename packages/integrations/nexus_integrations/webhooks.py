@@ -122,3 +122,78 @@ class WebhookNotifier:
             except Exception as exc:
                 results.append({"webhook_id": wh.get("id"), "status": "error", "error": str(exc)})
         return results
+
+    @staticmethod
+    def sign_chatops_payload(payload_str: str, secret: Optional[str] = None) -> str:
+        sec = (secret if secret is not None else os.getenv("WEBHOOK_HMAC_SECRET", "")) or "nexus-chatops-dev"
+        return "sha256=" + hmac.new(sec.encode("utf-8"), payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def verify_chatops_signature(raw_body: bytes, signature_header: str, secret: Optional[str] = None) -> bool:
+        sec = (secret if secret is not None else os.getenv("WEBHOOK_HMAC_SECRET", "")) or "nexus-chatops-dev"
+        if not signature_header or not signature_header.startswith("sha256="):
+            return False
+        expected = "sha256=" + hmac.new(sec.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, signature_header.strip())
+
+    @classmethod
+    def build_chatops_card(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        callback_url: str = "/api/v1/integrations/webhooks/chatops/action",
+        provider: str = "slack",
+        secret: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build signed interactive Slack Block Kit or Microsoft Teams Adaptive Card for alert triage."""
+        fid = str(finding.get("id") or "unknown")
+        sev = str(finding.get("severity") or "HIGH").upper()
+        title = str(finding.get("title") or "Security Alert")
+        loc = f"{finding.get('file_path', 'unknown')}:{finding.get('line_start', 1)}"
+
+        def _signed(act: str) -> Dict[str, str]:
+            body = json.dumps({"finding_id": fid, "action": act}, sort_keys=True)
+            return {"value": body, "signature": cls.sign_chatops_payload(body, secret=secret)}
+
+        confirm_tok = _signed("confirm")
+        suppress_tok = _signed("suppress")
+        fix_tok = _signed("open_pr")
+
+        if provider.lower() == "teams":
+            return {
+                "type": "message",
+                "attachments": [{
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "content": {
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "type": "AdaptiveCard",
+                        "version": "1.4",
+                        "body": [
+                            {"type": "TextBlock", "size": "Medium", "weight": "Bolder", "text": f"[{sev}] {title}"},
+                            {"type": "TextBlock", "text": f"Location: `{loc}` | Finding `{fid}`", "wrap": True},
+                        ],
+                        "actions": [
+                            {"type": "Action.Http", "title": "Confirm Finding", "method": "POST", "url": callback_url, "body": confirm_tok["value"], "headers": [{"name": "X-Nexus-Signature-256", "value": confirm_tok["signature"]}]},
+                            {"type": "Action.Http", "title": "Suppress (FP)", "method": "POST", "url": callback_url, "body": suppress_tok["value"], "headers": [{"name": "X-Nexus-Signature-256", "value": suppress_tok["signature"]}]},
+                            {"type": "Action.Http", "title": "Open Verified PR", "method": "POST", "url": callback_url, "body": fix_tok["value"], "headers": [{"name": "X-Nexus-Signature-256", "value": fix_tok["signature"]}]},
+                        ],
+                    },
+                }],
+            }
+
+        return {
+            "blocks": [
+                {"type": "header", "text": {"type": "plain_text", "text": f"Sentinel Nexus [{sev}]: {title}"}},
+                {"type": "section", "text": {"type": "mrkdwn", "text": f"*Location:* `{loc}`\n*Finding:* `{fid}`\n*Rule:* `{finding.get('rule_id', 'rule')}`"}},
+                {
+                    "type": "actions",
+                    "elements": [
+                        {"type": "button", "text": {"type": "plain_text", "text": "Confirm"}, "style": "danger", "action_id": "nexus_confirm", "value": confirm_tok["value"], "url_signature": confirm_tok["signature"]},
+                        {"type": "button", "text": {"type": "plain_text", "text": "Suppress"}, "action_id": "nexus_suppress", "value": suppress_tok["value"], "url_signature": suppress_tok["signature"]},
+                        {"type": "button", "text": {"type": "plain_text", "text": "Open Verified PR"}, "style": "primary", "action_id": "nexus_open_pr", "value": fix_tok["value"], "url_signature": fix_tok["signature"]},
+                    ],
+                },
+            ],
+            "callback_url": callback_url,
+            "signatures": {"confirm": confirm_tok["signature"], "suppress": suppress_tok["signature"], "open_pr": fix_tok["signature"]},
+        }

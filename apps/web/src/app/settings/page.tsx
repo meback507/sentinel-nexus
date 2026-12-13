@@ -48,6 +48,20 @@ export default function SettingsAdminPage() {
     }
   };
 
+  const updateUserRole = async (userId: string, nextRole: string) => {
+    setMsg(null);
+    try {
+      await apiFetch(`/auth/users/${userId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ role: nextRole }),
+      });
+      setMsg(`Updated user RBAC role to '${nextRole}'.`);
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to update role");
+    }
+  };
+
   return (
     <AppShell title="Settings, OIDC SSO & RBAC Users">
       {msg ? <div className="mb-4 rounded-card border border-primary/40 bg-primary/10 px-4 py-2 text-xs text-primary">{msg}</div> : null}
@@ -92,7 +106,19 @@ export default function SettingsAdminPage() {
                 <tr key={u.id}>
                   <td className="py-2 pr-3 font-semibold">{u.username}</td>
                   <td className="py-2 px-3">{u.email}</td>
-                  <td className="py-2 px-3">{u.role}</td>
+                  <td className="py-2 px-3">
+                    <select
+                      aria-label={`Role for ${u.username}`}
+                      value={u.role}
+                      onChange={(e) => updateUserRole(u.id, e.target.value)}
+                      className="rounded border border-border bg-paper px-1.5 py-0.5 text-xs"
+                    >
+                      <option value="developer">developer</option>
+                      <option value="secops">secops</option>
+                      <option value="auditor">auditor</option>
+                      <option value="admin">admin</option>
+                    </select>
+                  </td>
                   <td className="py-2 pl-3 text-ink-muted">{(u.assigned_projects || []).length} assigned</td>
                 </tr>
               ))}

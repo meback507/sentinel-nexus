@@ -487,10 +487,24 @@ def run_scan_pipeline(
         forecaster = IncidentForecaster()
         incident_links = db.count_incident_links(project_id=project_id)
 
+        from nexus_detectors.runtime_plugins import rasp_engine
+
         for f in findings:
+            rt_reach = rasp_engine.resolve_runtime_reachability(
+                project_id=project_id,
+                package_name=f.package_name,
+                file_path=f.file_path,
+                code_snippet=f.code_snippet,
+            )
+            eff_reach = (
+                Reachability(rt_reach)
+                if rt_reach in {"REACHABLE", "DORMANT"}
+                else (Reachability.REACHABLE if f.engine.startswith("sast") else f.reachability)
+            )
+            f.reachability = eff_reach
             rctx = RiskContext(
                 exposure=exposure,
-                reachability=Reachability.REACHABLE if f.engine.startswith("sast") else f.reachability,
+                reachability=eff_reach,
                 incident_links_count=incident_links,
             )
             rres = risk_scorer.score(f, rctx)

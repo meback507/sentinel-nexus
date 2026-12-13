@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { apiFetch, setAuthToken } from "@/lib/api";
 
@@ -9,10 +9,41 @@ export default function LoginPage() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [bootstrapMode, setBootstrapMode] = useState(false);
+  const [ssoMode, setSsoMode] = useState(false);
+  const [ssoEmail, setSsoEmail] = useState("");
+  const [oidcCfg, setOidcCfg] = useState<{ enabled: boolean; issuer: string; client_id: string } | null>(null);
   const [email, setEmail] = useState("");
   const [bootstrapToken, setBootstrapToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    apiFetch<{ enabled: boolean; issuer: string; client_id: string }>("/auth/oidc/config")
+      .then(setOidcCfg)
+      .catch(() => {});
+  }, []);
+
+  const handleOidcLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ access_token: string }>("/auth/oidc/callback", {
+        method: "POST",
+        body: JSON.stringify({
+          email: ssoEmail,
+          subject: `oidc-${ssoEmail}`,
+          issuer: oidcCfg?.issuer || "",
+        }),
+      });
+      setAuthToken(res.access_token);
+      router.push("/");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "OIDC SSO authentication failed");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,6 +90,31 @@ export default function LoginPage() {
           </div>
         ) : null}
 
+        {ssoMode ? (
+          <form onSubmit={handleOidcLogin} className="space-y-3.5">
+            <div className="rounded border border-border bg-paper px-3 py-2 text-xs text-ink-muted">
+              Enterprise OIDC Issuer: <span className="font-mono text-ink">{oidcCfg?.issuer || "Configure OIDC_ISSUER in server env"}</span>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink mb-1">Corporate SSO Email</label>
+              <input
+                type="email"
+                value={ssoEmail}
+                onChange={(e) => setSsoEmail(e.target.value)}
+                required
+                className="w-full rounded-md border border-border bg-paper px-3 py-2 text-sm text-ink"
+                placeholder="engineer@company.com"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full rounded-md bg-signal-ai text-white py-2 text-sm font-medium hover:opacity-95 disabled:opacity-60"
+            >
+              {loading ? "Exchanging OIDC token..." : "Sign In via OIDC SSO"}
+            </button>
+          </form>
+        ) : (
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <div>
             <label className="block text-xs font-medium text-ink mb-1">Username</label>
@@ -118,15 +174,31 @@ export default function LoginPage() {
             {loading ? "Authenticating..." : bootstrapMode ? "Bootstrap & Sign In" : "Sign In"}
           </button>
         </form>
+        )}
 
-        <div className="mt-4 pt-3 border-t border-border flex items-center justify-between text-xs text-ink-muted">
-          <button
-            type="button"
-            onClick={() => setBootstrapMode(!bootstrapMode)}
-            className="text-primary hover:underline"
-          >
-            {bootstrapMode ? "Back to standard login" : "First time setup? Bootstrap admin"}
-          </button>
+        <div className="mt-4 pt-3 border-t border-border flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setSsoMode(false);
+                setBootstrapMode(!bootstrapMode);
+              }}
+              className="text-primary hover:underline"
+            >
+              {bootstrapMode ? "Back to standard login" : "First time setup"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBootstrapMode(false);
+                setSsoMode(!ssoMode);
+              }}
+              className="text-signal-ai hover:underline"
+            >
+              {ssoMode ? "Use password login" : `OIDC SSO${oidcCfg?.enabled ? " (Ready)" : ""}`}
+            </button>
+          </div>
           <span className="font-mono">JWT HS256</span>
         </div>
       </div>

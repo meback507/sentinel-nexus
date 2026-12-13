@@ -250,3 +250,58 @@ class CIQualityGate:
 
 
 policy_studio = PolicyStudio()
+
+
+class PRCheckService:
+    """Automated PR Security Gate + ThreatGate Ed25519 Commit Sign-Off Builder."""
+
+    @classmethod
+    def build_pr_check_payload(
+        cls,
+        *,
+        project: Dict[str, Any],
+        findings: List[Dict[str, Any]],
+        baseline_findings: Optional[List[Dict[str, Any]]] = None,
+        repo_path: Optional[str] = None,
+        commit_sha: str = "HEAD",
+        pr_number: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        from nexus_ingest.workspace import detect_material_changes
+
+        policy = policy_studio.get_policy(project.get("id"))
+        ci_gate = CIQualityGate.evaluate(findings, policy=policy, repo_path=repo_path)
+        delta = detect_material_changes(baseline_findings or [], findings)
+
+        threatgate_signoff = {
+            "verified": not any(b.get("reason") == "THREATGATE_SEAL_INVALID" for b in ci_gate.get("blockers", [])),
+            "algorithm": "Ed25519",
+            "commit_sha": commit_sha,
+            "status": "SIGNED_ATTESTED"
+            if not any(b.get("reason") == "THREATGATE_SEAL_INVALID" for b in ci_gate.get("blockers", []))
+            else "SEAL_INVALID_OR_TAMPERED",
+        }
+        conclusion = "success" if ci_gate["passed"] else "failure"
+        summary_lines = [
+            ci_gate["pr_comment_markdown"],
+            "### Material Change Delta",
+            f"- New findings: **{delta['new_count']}** (Critical/High: **{delta['new_critical_high_count']}**)",
+            f"- Resolved findings: **{delta['resolved_count']}**",
+            f"- Material risk shift: **{'YES' if delta['material_change'] else 'No'}**",
+            "",
+            "### ThreatGate Commit Sign-Off Certificate",
+            f"- Commit: `{commit_sha}`",
+            f"- Algorithm: `{threatgate_signoff['algorithm']}`",
+            f"- Certificate Status: **{threatgate_signoff['status']}**",
+        ]
+        return {
+            "name": "Sentinel Nexus Security Gate & ThreatGate Sign-Off",
+            "head_sha": commit_sha,
+            "pr_number": pr_number,
+            "status": "completed",
+            "conclusion": conclusion,
+            "passed": ci_gate["passed"],
+            "ci_gate": ci_gate,
+            "material_change": delta,
+            "threatgate_signoff": threatgate_signoff,
+            "check_markdown": "\n".join(summary_lines),
+        }

@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 from nexus_core.events import DomainEvent, event_bus
 from nexus_core.models import AnalysisDepth
 from nexus_db.sqlite_store import db
-from nexus_risk.intel_sync import CISAService, EPSSService
+from nexus_risk.intel_sync import BlastRadiusSweeper, CISAService, EPSSService
 from nexus_worker.celery_app import celery_app
 from nexus_worker.pipeline import run_scan_pipeline
 
@@ -56,13 +56,18 @@ def sync_threat_intel_task(
         score_date=epss_date,
         scores=[],
     )
+    blast = BlastRadiusSweeper.sweep_org(db)
     event_bus.publish(
         DomainEvent(
             event_type="threat_intel.synced",
-            payload={"epss": batch_res, "cisa_kev_catalog_size": len(cisa._live_kev_cache)},
+            payload={
+                "epss": batch_res,
+                "cisa_kev_catalog_size": len(getattr(cisa, "_cache", {})),
+                "kev_blast_impacted_projects": blast["impacted_projects_count"],
+            },
         )
     )
-    return {"status": "synced", "epss": batch_res}
+    return {"status": "synced", "epss": batch_res, "blast_radius": blast}
 
 
 @celery_app.task(name="nexus.retrain_fp_model")

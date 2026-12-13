@@ -14,12 +14,34 @@ interface DepTreeNode {
   vulnerabilities: Array<{ finding_id: string; cve?: string; severity: string; reachability: string }>;
 }
 
+interface BlastReport {
+  cisa_kev?: boolean;
+  total_projects_scanned: number;
+  impacted_projects_count: number;
+  total_finding_hits: number;
+  total_code_vector_hits: number;
+  impacted_services: Array<{
+    project_id: string;
+    project_name: string;
+    exposure: string;
+    blast_score: number;
+    matching_findings: Array<{ title: string; severity: string }>;
+    matching_code_vectors: Array<{ file_path: string; symbol: string }>;
+  }>;
+}
+
 export default function SupplyChainPage() {
   const [sbomFormat, setSbomFormat] = useState<"cyclonedx" | "spdx" | "openvex">("cyclonedx");
   const [sbom, setSbom] = useState<Record<string, unknown> | null>(null);
   const [depTree, setDepTree] = useState<DepTreeNode[]>([]);
   const [attackPath, setAttackPath] = useState<Record<string, unknown> | null>(null);
   const [rasp, setRasp] = useState<Record<string, unknown> | null>(null);
+  const [sweepCve, setSweepCve] = useState("CVE-2021-44228");
+  const [sweepPkg, setSweepPkg] = useState("");
+  const [blastReport, setBlastReport] = useState<BlastReport | null>(null);
+  const [otelEndpoints, setOtelEndpoints] = useState("/api/v1/orders");
+  const [otelPackages, setOtelPackages] = useState("requests");
+  const [telemetryMsg, setTelemetryMsg] = useState<string | null>(null);
 
   useEffect(() => {
     const pid = window.localStorage.getItem("nexus_project_id") || "";
@@ -27,7 +49,7 @@ export default function SupplyChainPage() {
     apiFetch<Record<string, unknown>>(sbomPath).then(setSbom).catch(() => {});
   }, [sbomFormat]);
 
-  useEffect(() => {
+  const loadSupplyData = () => {
     const pid = window.localStorage.getItem("nexus_project_id") || "";
     const qs = pid ? `?project_id=${pid}` : "";
     apiFetch<Record<string, unknown>>(`/runtime/attack-path${qs}`).then(setAttackPath).catch(() => {});
@@ -37,7 +59,43 @@ export default function SupplyChainPage() {
         .then((res) => setDepTree(res.tree || []))
         .catch(() => {});
     }
+  };
+
+  useEffect(() => {
+    loadSupplyData();
   }, []);
+
+  const runBlastSweep = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await apiFetch<BlastReport>("/intel/blast-radius/sweep", {
+      method: "POST",
+      body: JSON.stringify({ cve_id: sweepCve || undefined, package_name: sweepPkg || undefined }),
+    }).catch(() => null);
+    if (res) setBlastReport(res);
+  };
+
+  const ingestTelemetry = async () => {
+    const pid = window.localStorage.getItem("nexus_project_id") || "";
+    if (!pid) {
+      setTelemetryMsg("Select a project in header first to push live OTel/eBPF spans.");
+      return;
+    }
+    try {
+      const res = await apiFetch<{ recalibrated_findings: number; loaded_packages_count: number }>("/runtime/telemetry", {
+        method: "POST",
+        body: JSON.stringify({
+          project_id: pid,
+          invoked_endpoints: otelEndpoints.split(",").map((s) => s.trim()).filter(Boolean),
+          loaded_packages: otelPackages.split(",").map((s) => s.trim()).filter(Boolean),
+          source: "opentelemetry",
+        }),
+      });
+      setTelemetryMsg(`Ingested OTel/eBPF trace (${res.loaded_packages_count} loaded packages) -> recalibrated ${res.recalibrated_findings} finding(s).`);
+      loadSupplyData();
+    } catch (e) {
+      setTelemetryMsg(e instanceof Error ? e.message : "Failed to push runtime telemetry");
+    }
+  };
 
   const components =
     (sbom?.components as Array<Record<string, string>> | undefined) ||
@@ -45,7 +103,41 @@ export default function SupplyChainPage() {
     [];
 
   return (
-    <AppShell title="Supply chain, CycloneDX/SPDX SBOM & Dependency Tree">
+    <AppShell title="Supply chain, CNAPP Attack Path & Org Blast-Radius">
+      {/* Org-Wide Zero-Day / KEV Blast-Radius Sweeper */}
+      <form onSubmit={runBlastSweep} className="mb-6 rounded-card border border-border bg-surface p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Org-Wide Zero-Day / CISA KEV Blast-Radius Sweeper</h2>
+            <p className="text-xs text-ink-muted">Sweeps all org repositories, SBOM packages, and `code_vectors` for vulnerable exposure.</p>
+          </div>
+          <div className="flex flex-wrap gap-2 text-xs">
+            <input value={sweepCve} onChange={(e) => setSweepCve(e.target.value)} placeholder="CVE ID (e.g. CVE-2021-44228)" className="rounded border border-border bg-paper px-2.5 py-1 font-mono" />
+            <input value={sweepPkg} onChange={(e) => setSweepPkg(e.target.value)} placeholder="Package / symbol token" className="rounded border border-border bg-paper px-2.5 py-1 font-mono" />
+            <button type="submit" className="px-3 py-1 rounded bg-primary text-primary-ink font-medium">
+              Sweep Org
+            </button>
+          </div>
+        </div>
+        {blastReport ? (
+          <div className="rounded border border-border bg-paper p-3 text-xs space-y-2">
+            <div className="flex flex-wrap gap-4 font-mono">
+              <span>Scanned Projects: <strong>{blastReport.total_projects_scanned}</strong></span>
+              <span>Impacted: <strong>{blastReport.impacted_projects_count}</strong></span>
+              <span>Finding Hits: <strong>{blastReport.total_finding_hits}</strong></span>
+              <span>Vector Matches: <strong>{blastReport.total_code_vector_hits}</strong></span>
+              {blastReport.cisa_kev ? <span className="text-sev-critical font-semibold">CISA KEV ACTIVE</span> : null}
+            </div>
+            {blastReport.impacted_services.map((svc) => (
+              <div key={svc.project_id} className="flex items-center justify-between border-t border-border pt-1.5">
+                <span className="font-semibold">{svc.project_name} <span className="font-mono text-ink-muted">({svc.exposure})</span></span>
+                <span className="font-mono text-ink-muted">Findings: {svc.matching_findings.length} · Vectors: {svc.matching_code_vectors.length} · Blast Score {svc.blast_score}</span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </form>
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-6">
           <div className="rounded-card border border-border bg-surface p-4">
@@ -65,7 +157,7 @@ export default function SupplyChainPage() {
                 ))}
               </div>
             </div>
-            <div className="overflow-x-auto max-h-72 overflow-y-auto">
+            <div className="overflow-x-auto max-h-64 overflow-y-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-border text-left text-ink-muted">
@@ -96,7 +188,7 @@ export default function SupplyChainPage() {
 
           <div className="rounded-card border border-border bg-surface p-4">
             <h2 className="text-sm font-semibold mb-3">Reachable Dependency Tree ({depTree.length})</h2>
-            <div className="space-y-2 max-h-64 overflow-y-auto">
+            <div className="space-y-2 max-h-56 overflow-y-auto">
               {depTree.map((node) => (
                 <div key={`${node.name}@${node.version}`} className="rounded border border-border bg-paper p-2.5 text-xs">
                   <div className="flex items-center justify-between font-mono">
@@ -124,15 +216,26 @@ export default function SupplyChainPage() {
         </div>
 
         <div className="space-y-4">
+          <div className="rounded-card border border-border bg-surface p-4 space-y-2 text-xs">
+            <h2 className="text-sm font-semibold">Live Production Telemetry (OTel / eBPF)</h2>
+            <input value={otelEndpoints} onChange={(e) => setOtelEndpoints(e.target.value)} placeholder="Invoked routes (comma separated)" className="w-full rounded border border-border bg-paper px-2 py-1 font-mono" />
+            <input value={otelPackages} onChange={(e) => setOtelPackages(e.target.value)} placeholder="Loaded runtime packages" className="w-full rounded border border-border bg-paper px-2 py-1 font-mono" />
+            <button onClick={ingestTelemetry} className="w-full py-1.5 rounded bg-signal-ai text-white font-medium">
+              Calibrate Reachability via OTel/eBPF
+            </button>
+            {telemetryMsg ? <div className="text-primary">{telemetryMsg}</div> : null}
+          </div>
+
           <div className="rounded-card border border-border bg-surface p-4">
-            <h2 className="text-sm font-semibold mb-2">Attack path graph</h2>
+            <h2 className="text-sm font-semibold mb-2">Code-to-Cloud CNAPP Attack Paths</h2>
             <pre className="rounded border border-border bg-paper p-2.5 text-[11px] font-mono overflow-x-auto max-h-48">
               {JSON.stringify(attackPath || {}, null, 2)}
             </pre>
           </div>
+
           <div className="rounded-card border border-border bg-surface p-4">
-            <h2 className="text-sm font-semibold mb-2">RASP runtime telemetry</h2>
-            <pre className="rounded border border-border bg-paper p-2.5 text-[11px] font-mono overflow-x-auto max-h-48">
+            <h2 className="text-sm font-semibold mb-2">RASP & Runtime Profiles</h2>
+            <pre className="rounded border border-border bg-paper p-2.5 text-[11px] font-mono overflow-x-auto max-h-40">
               {JSON.stringify(rasp || {}, null, 2)}
             </pre>
           </div>

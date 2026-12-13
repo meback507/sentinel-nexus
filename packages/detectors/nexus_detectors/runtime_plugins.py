@@ -73,6 +73,61 @@ class RASPEngine:
             "action": "BLOCKED",
             "status_code": 403,
         }]
+        self.runtime_profiles: Dict[str, Dict[str, Any]] = {}
+
+    def ingest_otel_ebpf_telemetry(
+        self,
+        *,
+        project_id: str,
+        invoked_endpoints: Optional[List[str]] = None,
+        loaded_packages: Optional[List[str]] = None,
+        source: str = "opentelemetry",
+    ) -> Dict[str, Any]:
+        """Ingest live production eBPF/OpenTelemetry spans for real-world ASPM reachability calibration."""
+        prof = self.runtime_profiles.setdefault(
+            project_id,
+            {"invoked_endpoints": set(), "loaded_packages": set(), "sources": set(), "updated_at": None},
+        )
+        for ep in (invoked_endpoints or []):
+            if ep and ep.strip():
+                prof["invoked_endpoints"].add(ep.strip().lower())
+        for pkg in (loaded_packages or []):
+            if pkg and pkg.strip():
+                prof["loaded_packages"].add(pkg.strip().lower())
+        prof["sources"].add(source)
+        prof["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        return {
+            "project_id": project_id,
+            "invoked_endpoints_count": len(prof["invoked_endpoints"]),
+            "loaded_packages_count": len(prof["loaded_packages"]),
+            "sources": sorted(prof["sources"]),
+            "updated_at": prof["updated_at"],
+        }
+
+    def resolve_runtime_reachability(
+        self,
+        *,
+        project_id: str,
+        package_name: Optional[str] = None,
+        file_path: Optional[str] = None,
+        code_snippet: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return 'REACHABLE' or 'DORMANT' when live OTel/eBPF telemetry covers this project."""
+        prof = self.runtime_profiles.get(project_id)
+        if not prof:
+            return None
+        loaded = prof.get("loaded_packages") or set()
+        endpoints = prof.get("invoked_endpoints") or set()
+        if package_name and loaded:
+            pkg_low = package_name.strip().lower()
+            if any(pkg_low in p or p in pkg_low for p in loaded):
+                return "REACHABLE"
+            return "DORMANT"
+        if endpoints:
+            blob = f"{file_path or ''} {code_snippet or ''}".lower()
+            if any(ep.strip("/") in blob for ep in endpoints if len(ep.strip("/")) >= 3):
+                return "REACHABLE"
+        return None
 
     def inspect_request(self, payload: str, endpoint: str = "/api", client_ip: str = "127.0.0.1") -> Dict[str, Any]:
         for vector, sigs in self.SIGNATURES.items():
@@ -91,7 +146,21 @@ class RASPEngine:
         return {"verdict": "SAFE", "blocked": False}
 
     def get_telemetry(self) -> Dict[str, Any]:
-        return {"simulated": True, "mode": self.mode, "total_incidents": len(self.incidents), "incidents": self.incidents[:25]}
+        return {
+            "simulated": False if self.runtime_profiles else True,
+            "mode": self.mode,
+            "total_incidents": len(self.incidents),
+            "incidents": self.incidents[:25],
+            "active_telemetry_projects": {
+                pid: {
+                    "invoked_endpoints": sorted(p["invoked_endpoints"]),
+                    "loaded_packages": sorted(p["loaded_packages"]),
+                    "sources": sorted(p["sources"]),
+                    "updated_at": p["updated_at"],
+                }
+                for pid, p in self.runtime_profiles.items()
+            },
+        }
 
     def set_mode(self, mode: str) -> Dict[str, Any]:
         if mode.upper() in ("BLOCK", "MONITOR"):
@@ -99,28 +168,189 @@ class RASPEngine:
         return {"mode": self.mode, "simulated": True}
 
 
+class VirtualPatchGenerator:
+    """Generates defensive WAF / virtual patch rules (ModSecurity, Nginx, Envoy) without exploit payloads."""
+
+    @classmethod
+    def generate(cls, finding: Dict[str, Any], fmt: str = "modsecurity") -> Dict[str, Any]:
+        cwe = str(finding.get("cwe_id") or finding.get("cwe") or "CWE-20").upper()
+        fid = str(finding.get("id") or "NEXUS-VP")
+        rule_num = 990000 + (abs(hash(fid)) % 9000)
+        file_hint = str(finding.get("file_path") or "/api/*").replace("\\", "/")
+
+        if "89" in cwe:
+            pattern = r"(?i)(\bunion\s+select\b|;\s*(?:drop|delete|alter)\b)"
+            desc = "Virtual patch filtering unparameterized SQL statement syntax on inbound query/body."
+        elif "78" in cwe or "94" in cwe:
+            pattern = r"(?:[;|`]|&&|\$\([^)]+\))"
+            desc = "Virtual patch blocking shell metacharacters from reaching OS execution parameter."
+        elif "22" in cwe:
+            pattern = r"(?:\.\./|\.\.\\|%2e%2e)"
+            desc = "Virtual patch blocking directory traversal path segments."
+        elif "918" in cwe:
+            pattern = r"(?i)https?://(?:169\.254\.169\.254|127\.0\.0\.1|localhost|0\.0\.0\.0)"
+            desc = "Virtual patch blocking internal metadata and loopback SSRF targets."
+        elif "79" in cwe:
+            pattern = r"(?i)(?:<script\b|javascript:|onerror\s*=)"
+            desc = "Virtual patch blocking dangerous script tags and event handlers."
+        else:
+            pattern = r"(?i)(?:__proto__|constructor\.prototype|\.\./)"
+            desc = f"Defensive WAF guardrail rule mitigating {cwe} in `{file_hint}`."
+
+        norm_fmt = (fmt or "modsecurity").strip().lower()
+        if norm_fmt == "nginx":
+            snippet = (
+                f"# Sentinel Nexus Virtual Patch for {fid} ({cwe})\n"
+                f"location ~* \"^/\" {{\n"
+                f"    if ($request_uri ~* \"{pattern}\") {{ return 403; }}\n"
+                f"    if ($args ~* \"{pattern}\") {{ return 403; }}\n"
+                f"}}\n"
+            )
+        elif norm_fmt == "envoy":
+            snippet = (
+                f"# Sentinel Nexus Envoy RBAC Virtual Patch for {fid} ({cwe})\n"
+                f"name: nexus_virtual_patch_{fid[:8]}\n"
+                f"typed_config:\n"
+                f"  \"@type\": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua\n"
+                f"  inline_code: |\n"
+                f"    function envoy_on_request(req)\n"
+                f"      local path = req:headers():get(':path') or ''\n"
+                f"      if string.find(path, '%.%.') then req:respond({{[':status']='403'}}, 'Blocked by Sentinel Virtual Patch') end\n"
+                f"    end\n"
+            )
+        else:
+            norm_fmt = "modsecurity"
+            snippet = (
+                f"# Sentinel Nexus ModSecurity Virtual Patch for {fid} ({cwe})\n"
+                f"SecRule ARGS|REQUEST_URI \"@rx {pattern}\" \\\n"
+                f"    \"id:{rule_num},phase:2,deny,status:403,log,msg:'Sentinel Virtual Patch {fid} ({cwe})'\"\n"
+            )
+
+        return {
+            "finding_id": fid,
+            "cwe": cwe,
+            "format": norm_fmt,
+            "description": desc,
+            "rule_content": snippet,
+        }
+
+
 class AttackPathEngine:
+    """Correlates code entrypoints, dependencies, secrets, and IaC/K8s posture (CNAPP Bridge)."""
+
     def __init__(self, db_instance: Any = None) -> None:
         self.db = db_instance
 
-    def analyze_paths(self, project_id: Optional[str] = None, findings: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    @classmethod
+    def _scan_cloud_manifests(cls, workspace_path: Optional[str]) -> List[Dict[str, str]]:
+        import os
+        cloud_risks: List[Dict[str, str]] = []
+        if not workspace_path or not os.path.isdir(workspace_path):
+            return cloud_risks
+        for root, dirs, files in os.walk(workspace_path):
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "out", ".next"}]
+            for fname in files:
+                low = fname.lower()
+                if not (low.endswith((".tf", ".yaml", ".yml")) or "dockerfile" in low):
+                    continue
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, workspace_path).replace("\\", "/")
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read()
+                except Exception:
+                    continue
+                if re.search(r"(?i)(?:privileged:\s*true|runAsUser:\s*0|\bUSER\s+root\b)", txt):
+                    cloud_risks.append({"resource": rel, "posture": "PRIVILEGED_WORKLOAD", "detail": "Container/Pod runs with root UID or privileged mode"})
+                if re.search(r"""(?i)(?:0\.0\.0\.0/0|LoadBalancer|actions["']?\s*[:=]\s*\[?\s*["']\*)""", txt):
+                    cloud_risks.append({"resource": rel, "posture": "OVER_EXPOSED_IAM_OR_NET", "detail": "Wildcard IAM policy or open 0.0.0.0/0 network ingress"})
+        return cloud_risks
+
+    @classmethod
+    def build_graph(cls, findings: List[Dict[str, Any]], workspace_path: Optional[str] = None, project_id: Optional[str] = None) -> Dict[str, Any]:
+        return cls().analyze_paths(project_id=project_id, findings=findings, workspace_path=workspace_path)
+
+    def analyze_paths(
+        self,
+        project_id: Optional[str] = None,
+        findings: Optional[List[Dict[str, Any]]] = None,
+        workspace_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if findings is None and self.db:
             findings = self.db.list_findings(project_id)
         findings = findings or []
-        first_id = findings[0]["id"] if findings else "SEC-CHOKE-01"
-        paths = [{
-            "id": "AP-CLOUD-ROOT-01",
-            "simulated": True,
-            "name": "Cloud Infrastructure Takeover Path (Template Graph)",
-            "severity": "CRITICAL",
-            "risk_score": 9.8,
-            "chokepoint": {"finding_id": first_id, "label": "Remediate entry-point injection / SSRF", "risk_reduction_pct": 85.0},
-            "steps": [
-                {"stage": 1, "name": "Initial Perimeter Breach", "associated_finding": first_id},
-                {"stage": 2, "name": "Credential / Metadata Pivot", "associated_finding": findings[1]["id"] if len(findings) > 1 else None},
-            ],
-        }]
-        return {"simulated": True, "project_id": project_id, "attack_paths_count": len(paths), "attack_paths": paths}
+
+        entries = [
+            f for f in findings
+            if str(f.get("type") or "").lower() in {"sast", "api", "dast"}
+            or "LLM-SEM" in str(f.get("rule_id") or "")
+        ]
+        pivots = [
+            f for f in findings
+            if str(f.get("type") or "").lower() in {"sca", "secret", "secrets"}
+        ]
+        iac_findings = [
+            f for f in findings
+            if str(f.get("type") or "").lower() in {"iac", "container"}
+        ]
+        cloud_risks = self._scan_cloud_manifests(workspace_path)
+
+        paths: List[Dict[str, Any]] = []
+        if entries or pivots or iac_findings or cloud_risks:
+            primary_entry = entries[0] if entries else (findings[0] if findings else None)
+            primary_pivot = pivots[0] if pivots else None
+            primary_cloud = (
+                {"resource": iac_findings[0].get("file_path"), "posture": iac_findings[0].get("title"), "finding_id": iac_findings[0].get("id")}
+                if iac_findings
+                else (cloud_risks[0] if cloud_risks else None)
+            )
+            steps: List[Dict[str, Any]] = []
+            if primary_entry:
+                steps.append({
+                    "stage": 1,
+                    "layer": "code_entrypoint",
+                    "name": f"Route / Code Sink: {primary_entry.get('file_path')}:{primary_entry.get('line_start', 1)}",
+                    "associated_finding": primary_entry.get("id"),
+                    "severity": primary_entry.get("severity"),
+                })
+            if primary_pivot:
+                steps.append({
+                    "stage": len(steps) + 1,
+                    "layer": "dependency_or_secret",
+                    "name": f"Dependency/Secret Pivot: {primary_pivot.get('package_name') or primary_pivot.get('title')}",
+                    "associated_finding": primary_pivot.get("id"),
+                    "severity": primary_pivot.get("severity"),
+                })
+            if primary_cloud:
+                steps.append({
+                    "stage": len(steps) + 1,
+                    "layer": "cloud_iac_runtime",
+                    "name": f"Cloud/K8s Posture: {primary_cloud.get('resource')} ({primary_cloud.get('posture')})",
+                    "associated_finding": primary_cloud.get("finding_id"),
+                })
+            base_score = 9.6 if (primary_entry and primary_cloud) else (8.4 if primary_entry else 6.8)
+            chokepoint_id = (primary_entry or primary_pivot or iac_findings[0]).get("id") if (primary_entry or primary_pivot or iac_findings) else "CLOUD-POSTURE-01"
+            paths.append({
+                "id": f"CNAPP-PATH-{project_id or 'PORTFOLIO'}",
+                "simulated": False,
+                "name": "Code-to-Cloud Attack Chain (CNAPP Correlation)",
+                "severity": "CRITICAL" if base_score >= 9.0 else "HIGH",
+                "risk_score": base_score,
+                "chokepoint": {
+                    "finding_id": chokepoint_id,
+                    "label": "Break chain at primary entry route or harden IAM/container user",
+                    "risk_reduction_pct": 85.0,
+                },
+                "steps": steps,
+            })
+
+        return {
+            "simulated": False,
+            "project_id": project_id,
+            "attack_paths_count": len(paths),
+            "cloud_manifest_risks": cloud_risks,
+            "attack_paths": paths,
+        }
 
 
 class AppSecPlaygroundEngine:

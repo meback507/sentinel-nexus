@@ -518,3 +518,17 @@ def apply_fix(
         "verification": verification.model_dump(),
         "pr": pr_info,
     }
+
+
+@router.get("/{finding_id}/virtual-patch")
+def export_virtual_patch(
+    finding_id: str,
+    format: str = Query(default="modsecurity"),
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    """Export defensive ModSecurity/Nginx/Envoy virtual WAF patch rule for a finding."""
+    from nexus_detectors.runtime_plugins import VirtualPatchGenerator
+
+    finding = assert_finding_access(actor, finding_id, store, action="findings:read")
+    return VirtualPatchGenerator.generate(finding, fmt=format)

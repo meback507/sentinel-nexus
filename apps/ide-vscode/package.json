@@ -95,6 +95,12 @@
         "category": "Sentinel AppSec"
       },
       {
+        "command": "sentinel.applyVerifiedServerFix",
+        "title": "Sentinel: Apply Verified NexusFixer Patch",
+        "category": "Sentinel AppSec",
+        "icon": "$(wrench)"
+      },
+      {
         "command": "sentinel.configureCloud",
         "title": "Sentinel: Connect to Cloud Server & API Token",
         "category": "Sentinel AppSec",

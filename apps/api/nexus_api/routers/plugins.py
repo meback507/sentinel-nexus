@@ -58,6 +58,13 @@ class SBOMDriftRequest(BaseModel):
     current_packages: List[Dict[str, Any]]
 
 
+class RuntimeTelemetryRequest(BaseModel):
+    project_id: str
+    invoked_endpoints: List[str] = []
+    loaded_packages: List[str] = []
+    source: str = "opentelemetry"
+
+
 @router.post("/threatgate/scan")
 def run_threatgate_scan(
     req: ThreatGateScanRequest,
@@ -144,14 +151,59 @@ def get_rasp_telemetry(actor: ActorContext = Depends(get_current_actor)) -> dict
     return rasp_engine.get_telemetry()
 
 
+@router.post("/runtime/telemetry")
+def ingest_runtime_telemetry(
+    req: RuntimeTelemetryRequest,
+    actor: ActorContext = Depends(require_action("scans:trigger")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    """Ingest production OTel/eBPF telemetry and recalibrate open findings' reachability & risk scores."""
+    from nexus_api.deps import assert_project_access
+    from nexus_api.routers.findings import _dict_to_domain_finding
+    from nexus_core.models import Exposure, Reachability, RiskContext
+    from nexus_risk.scorer import NexusRiskScorer
+
+    proj = assert_project_access(actor, req.project_id, store)
+    summary = rasp_engine.ingest_otel_ebpf_telemetry(
+        project_id=req.project_id,
+        invoked_endpoints=req.invoked_endpoints,
+        loaded_packages=req.loaded_packages,
+        source=req.source,
+    )
+    scorer = NexusRiskScorer()
+    exp = Exposure(str(proj.get("exposure") or "internal").lower()) if proj.get("exposure") in {"internet", "internal", "offline"} else Exposure.INTERNAL
+    recalibrated = 0
+    for f in store.list_findings(project_id=req.project_id):
+        rt = rasp_engine.resolve_runtime_reachability(
+            project_id=req.project_id,
+            package_name=f.get("package_name"),
+            file_path=f.get("file_path"),
+            code_snippet=f.get("code_snippet"),
+        )
+        if rt in {"REACHABLE", "DORMANT"}:
+            dom = _dict_to_domain_finding(f)
+            dom.reachability = Reachability(rt)
+            rres = scorer.score(dom, RiskContext(exposure=exp, reachability=dom.reachability))
+            store.update_finding_reachability(f["id"], rt, rres.risk_score, rres.quadrant.value)
+            recalibrated += 1
+    return {**summary, "recalibrated_findings": recalibrated}
+
+
 @router.get("/runtime/attack-path")
 def get_attack_paths(
     project_id: Optional[str] = Query(default=None),
     actor: ActorContext = Depends(get_current_actor),
     store: SentinelDB = Depends(get_store),
 ) -> dict:
+    import os
     findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=project_id))
-    return AttackPathEngine.build_graph(findings)
+    ws = None
+    if project_id:
+        proj = store.get_project_by_id(project_id) or {}
+        cand = str(proj.get("git_url") or "")
+        if cand and os.path.isdir(cand):
+            ws = cand
+    return AttackPathEngine.build_graph(findings, workspace_path=ws, project_id=project_id)
 
 
 @router.post("/runtime/playground")

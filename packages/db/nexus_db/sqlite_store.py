@@ -1498,6 +1498,26 @@ class SentinelDB:
             )
             return cur.rowcount > 0
 
+    def update_finding_reachability(
+        self,
+        finding_id: str,
+        reachability_status: str,
+        composite_risk_score: Optional[float] = None,
+        quadrant: Optional[str] = None,
+    ) -> bool:
+        with self._get_conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE findings SET
+                    reachability_status = ?,
+                    composite_risk_score = COALESCE(?, composite_risk_score),
+                    quadrant = COALESCE(?, quadrant)
+                WHERE id = ?
+                """,
+                (reachability_status, composite_risk_score, quadrant, finding_id),
+            )
+            return cur.rowcount > 0
+
     def delete_finding(self, finding_id: str) -> bool:
         with self._get_conn() as conn:
             cur = conn.execute("DELETE FROM findings WHERE id = ?", (finding_id,))

@@ -13,7 +13,7 @@ from nexus_core.models import Exposure, Reachability, RiskContext
 from nexus_db.rls import ActorContext, AuthorizationPolicy
 from nexus_db.sqlite_store import SentinelDB
 from nexus_risk.forecaster import IncidentForecaster
-from nexus_risk.intel_sync import epss_service
+from nexus_risk.intel_sync import BlastRadiusSweeper, epss_service
 
 router = APIRouter(tags=["forecast"])
 
@@ -179,3 +179,43 @@ def get_human_review_queue(
             queue.append({**f, "review_reason": reason, "review_priority": priority})
     queue.sort(key=lambda item: item["review_priority"], reverse=True)
     return {"total": len(queue), "items": queue[:limit]}
+
+
+class BlastSweepRequest(BaseModel):
+    cve_id: Optional[str] = None
+    package_name: Optional[str] = None
+    token_query: Optional[str] = None
+
+
+@router.get("/intel/blast-radius")
+def get_org_blast_radius(
+    cve_id: Optional[str] = Query(default=None),
+    package_name: Optional[str] = Query(default=None),
+    token_query: Optional[str] = Query(default=None),
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    report = BlastRadiusSweeper.sweep_org(
+        store, cve_id=cve_id, package_name=package_name, token_query=token_query
+    )
+    report["impacted_services"] = [
+        svc for svc in report["impacted_services"]
+        if AuthorizationPolicy.can_access_project(actor, str(svc["project_id"]))
+    ]
+    report["impacted_projects_count"] = len(report["impacted_services"])
+    return report
+
+
+@router.post("/intel/blast-radius/sweep")
+def trigger_org_blast_sweep(
+    req: BlastSweepRequest,
+    actor: ActorContext = Depends(require_action("scans:trigger")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    return get_org_blast_radius(
+        cve_id=req.cve_id,
+        package_name=req.package_name,
+        token_query=req.token_query,
+        actor=actor,
+        store=store,
+    )

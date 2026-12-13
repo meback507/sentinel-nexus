@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Sentinel AppSec - Visual Studio Code / Antigravity IDE Extension
  * Real-time AST security scanning, vulnerability diagnostics, hover tooltips,
  * and project custom rules reflection (.sentinel/rules.yaml).
@@ -18,6 +18,11 @@ let rulesTreeProvider = null;
 let statusBarItem = null;
 let serverFindingsByFile = new Map(); // normalizedFilePath -> Array<vscode.Diagnostic>
 let serverFindingsRaw = []; // raw array of findings
+let serverFindingMetaByFile = new Map(); // normalizedFilePath -> Array<object>
+let connectedApiBaseUrl = null;
+let taintSourceDeco = null;
+let taintFlowDeco = null;
+let taintSinkDeco = null;
 
 
 // --- Built-in Default Security Rules ---
@@ -464,9 +469,26 @@ const DEFAULT_RULES = [
 function activate(context) {
     console.log('ðŸ›¡ï¸ Sentinel AppSec IDE Extension activated.');
 
-    // 1. Initialize Diagnostic Collection
+    // 1. Initialize Diagnostic Collection & Taint Decorators
     diagnosticCollection = vscode.languages.createDiagnosticCollection('sentinel');
     context.subscriptions.push(diagnosticCollection);
+    if (vscode.window && vscode.window.createTextEditorDecorationType) {
+        taintSourceDeco = vscode.window.createTextEditorDecorationType({
+            backgroundColor: 'rgba(14, 165, 233, 0.12)',
+            border: '1px dashed rgba(14, 165, 233, 0.5)',
+            after: { contentText: '  ← source', color: '#0ea5e9', margin: '0 0 0 8px' },
+        });
+        taintFlowDeco = vscode.window.createTextEditorDecorationType({
+            backgroundColor: 'rgba(245, 158, 11, 0.10)',
+            after: { contentText: '  ← flow', color: '#f59e0b', margin: '0 0 0 8px' },
+        });
+        taintSinkDeco = vscode.window.createTextEditorDecorationType({
+            backgroundColor: 'rgba(239, 68, 68, 0.14)',
+            border: '1px solid rgba(239, 68, 68, 0.55)',
+            after: { contentText: '  ← sink', color: '#ef4444', margin: '0 0 0 8px' },
+        });
+        context.subscriptions.push(taintSourceDeco, taintFlowDeco, taintSinkDeco);
+    }
 
     // 2. Initialize Status Bar
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
@@ -653,6 +675,10 @@ function activate(context) {
             applySuppressionComment(documentUri, range, ruleId);
         }),
 
+        vscode.commands.registerCommand('sentinel.applyVerifiedServerFix', async (documentUri, range, findingId) => {
+            await applyVerifiedServerPatch(documentUri, range, findingId);
+        }),
+
         vscode.commands.registerCommand('sentinel.openRulesYaml', async () => {
             const workspaceFolders = vscode.workspace.workspaceFolders;
             if (!workspaceFolders || workspaceFolders.length === 0) {
@@ -700,19 +726,50 @@ function activate(context) {
 
                 const ruleId = typeof match.code === 'object' ? match.code.value : match.code;
                 const rule = activeRules.find(r => r.id === ruleId) || { id: ruleId, name: match.message };
+                const srvMeta = findServerFindingForRange(document.uri.fsPath, match.range);
 
                 const md = new vscode.MarkdownString();
                 md.isTrusted = true;
-                md.appendMarkdown(`### ðŸ›¡ï¸ Sentinel AppSec: ${escapeMarkdown(rule.name || match.message)}\n\n`);
+                md.appendMarkdown(`### Sentinel AppSec: ${escapeMarkdown(srvMeta ? srvMeta.title : (rule.name || match.message))}\n\n`);
                 md.appendMarkdown(`- **Rule ID:** \`${rule.id}\`\n`);
-                md.appendMarkdown(`- **Severity:** \`${rule.severity || 'HIGH'}\`\n`);
-                md.appendMarkdown(`- **Origin:** ${rule.is_project_custom ? 'âš™ï¸ **Project Custom Rule** (`.sentinel/rules.yaml`)' : 'ðŸ›¡ï¸ Built-in Scanner Rule'}\n`);
-                if (rule.cwe) md.appendMarkdown(`- **CWE:** \`${rule.cwe}\`\n`);
+                md.appendMarkdown(`- **Severity:** \`${(srvMeta && srvMeta.severity) || rule.severity || 'HIGH'}\`\n`);
+                md.appendMarkdown(`- **Origin:** ${rule.is_project_custom ? '**Project Custom Rule** (`.sentinel/rules.yaml`)' : 'Sentinel Nexus Engine'}\n`);
+                if (rule.cwe || (srvMeta && srvMeta.cwe_id)) {
+                    md.appendMarkdown(`- **CWE:** \`${(srvMeta && srvMeta.cwe_id) || rule.cwe}\`\n`);
+                }
+                if (srvMeta) {
+                    const fpProb = srvMeta.nexus_score && typeof srvMeta.nexus_score.fp_prob === 'number'
+                        ? srvMeta.nexus_score.fp_prob
+                        : (typeof srvMeta.ai_confidence_score === 'number' ? (1 - srvMeta.ai_confidence_score) : null);
+                    if (fpProb !== null) {
+                        md.appendMarkdown(`- **P(False Positive):** \`${(fpProb * 100).toFixed(1)}%\` (AI TP Confidence: \`${((1 - fpProb) * 100).toFixed(1)}%\`)\n`);
+                    }
+                    if (srvMeta.ai_confidence_rationale) {
+                        md.appendMarkdown(`- **Reasoning:** ${escapeMarkdown(srvMeta.ai_confidence_rationale)}\n`);
+                    }
+                    const factors = srvMeta.nexus_score && srvMeta.nexus_score.fp_explanation_json;
+                    if (Array.isArray(factors) && factors.length > 0) {
+                        const fmtFactors = factors.slice(0, 4).map(f => `\`${f[0]}: ${f[1]}\``).join(', ');
+                        md.appendMarkdown(`- **Model Factors:** ${fmtFactors}\n`);
+                    }
+                    const meta = srvMeta.metadata || srvMeta.details || {};
+                    if (meta.source_line || (Array.isArray(meta.flow_lines) && meta.flow_lines.length > 0)) {
+                        const srcLn = meta.source_line || '?';
+                        const flows = (meta.flow_lines || []).map(l => `L${l}`).join(' -> ');
+                        md.appendMarkdown(`- **Taint Trace:** \`Source L${srcLn}\` -> ${flows || `L${srvMeta.line_start}`} -> \`Sink L${srvMeta.line_start}\`\n`);
+                    }
+                }
                 if (rule.standards && rule.standards.length > 0) {
                     md.appendMarkdown(`- **Compliance:** \`${rule.standards.join(', ')}\`\n`);
                 }
-                md.appendMarkdown(`\n**Remediation:**\n> ${rule.remediation || 'Review and refactor code according to secure coding guidelines.'}\n\n`);
-                md.appendMarkdown(`[âš¡ Suppress Rule](command:sentinel.applyQuickFix?${encodeURIComponent(JSON.stringify([document.uri.toString(), match.range, rule.id]))}) | [ðŸŒ Open Dashboard](command:sentinel.openDashboard)`);
+                md.appendMarkdown(`\n**Remediation:**\n> ${escapeMarkdown((srvMeta && srvMeta.remediation) || rule.remediation || 'Review and refactor code according to secure coding guidelines.')}\n\n`);
+                const actionsRow = [];
+                if (srvMeta && srvMeta.id) {
+                    actionsRow.push(`[Apply Verified Fix](command:sentinel.applyVerifiedServerFix?${encodeURIComponent(JSON.stringify([document.uri.toString(), match.range, srvMeta.id]))})`);
+                }
+                actionsRow.push(`[Suppress Rule](command:sentinel.applyQuickFix?${encodeURIComponent(JSON.stringify([document.uri.toString(), match.range, rule.id]))})`);
+                actionsRow.push(`[Open Dashboard](command:sentinel.openDashboard)`);
+                md.appendMarkdown(actionsRow.join(' | '));
 
                 return new vscode.Hover(md, match.range);
             }
@@ -727,6 +784,18 @@ function activate(context) {
                 for (const diag of context.diagnostics) {
                     if (diag.source && diag.source.includes('Sentinel')) {
                         const ruleId = typeof diag.code === 'object' ? diag.code.value : diag.code;
+                        const srvMeta = findServerFindingForRange(document.uri.fsPath, diag.range);
+                        if (srvMeta && srvMeta.id) {
+                            const fixAction = new vscode.CodeAction(`Sentinel: Apply Verified Fix for ${srvMeta.rule_id || ruleId}`, vscode.CodeActionKind.QuickFix);
+                            fixAction.command = {
+                                command: 'sentinel.applyVerifiedServerFix',
+                                title: 'Apply Verified NexusFixer Patch',
+                                arguments: [document.uri.toString(), diag.range, srvMeta.id]
+                            };
+                            fixAction.diagnostics = [diag];
+                            fixAction.isPreferred = true;
+                            actions.push(fixAction);
+                        }
                         const action = new vscode.CodeAction(`Sentinel: Suppress ${ruleId} for this line`, vscode.CodeActionKind.QuickFix);
                         action.command = {
                             command: 'sentinel.applyQuickFix',
@@ -734,7 +803,7 @@ function activate(context) {
                             arguments: [document.uri.toString(), diag.range, ruleId]
                         };
                         action.diagnostics = [diag];
-                        action.isPreferred = true;
+                        action.isPreferred = !(srvMeta && srvMeta.id);
                         actions.push(action);
                     }
                 }
@@ -748,6 +817,7 @@ function activate(context) {
         vscode.window.onDidChangeActiveTextEditor(editor => {
             if (editor && editor.document && editor.document.uri.scheme === 'file') {
                 scanDocument(editor.document);
+                renderInlineTaintDecorations(editor);
             }
         }),
 
@@ -1288,14 +1358,18 @@ async function syncWorkspaceFindingsFromServer() {
                 }
             } catch (_) {}
 
-            // Fetch from /api/findings
+            // Fetch from /api/v1/findings (with legacy /api/findings fallback)
             const queryParam = targetProjectId ? `?project_id=${targetProjectId}&status=open` : '?status=open';
-            const findingsUrl = buildApiUrl(targetUrl, `/api/findings${queryParam}`);
-            const res = await makeApiRequest(findingsUrl, { method: 'GET', headers, timeout: 3500 });
+            const findingsUrl = buildApiUrl(targetUrl, `/api/v1/findings${queryParam}`);
+            let res = await makeApiRequest(findingsUrl, { method: 'GET', headers, timeout: 3500 });
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+                res = await makeApiRequest(buildApiUrl(targetUrl, `/api/findings${queryParam}`), { method: 'GET', headers, timeout: 3500 });
+            }
             if (res.statusCode >= 200 && res.statusCode < 300) {
                 const data = JSON.parse(res.body);
-                if (Array.isArray(data)) {
-                    findings = data;
+                const list = Array.isArray(data) ? data : (Array.isArray(data && data.items) ? data.items : []);
+                if (list.length > 0 || Array.isArray(data) || (data && Array.isArray(data.items))) {
+                    findings = list;
                     connectedServerUrl = targetUrl;
                     break;
                 }
@@ -1317,8 +1391,10 @@ async function syncWorkspaceFindingsFromServer() {
         return 0;
     }
 
+    connectedApiBaseUrl = connectedServerUrl;
     serverFindingsRaw = findings;
     serverFindingsByFile.clear();
+    serverFindingMetaByFile.clear();
 
     let totalMapped = 0;
     const fileDiagnosticsMap = new Map();
@@ -1362,6 +1438,10 @@ async function syncWorkspaceFindingsFromServer() {
             fileDiagnosticsMap.set(normKey, []);
         }
         fileDiagnosticsMap.get(normKey).push(diag);
+        if (!serverFindingMetaByFile.has(normKey)) {
+            serverFindingMetaByFile.set(normKey, []);
+        }
+        serverFindingMetaByFile.get(normKey).push(f);
         totalMapped++;
     }
 
@@ -1380,9 +1460,100 @@ async function syncWorkspaceFindingsFromServer() {
         diagnosticCollection.set(fileUri, diags);
     }
 
+    if (vscode.window && vscode.window.activeTextEditor) {
+        renderInlineTaintDecorations(vscode.window.activeTextEditor);
+    }
     console.log(`[Sentinel IDE] Synchronized ${totalMapped} findings across ${fileDiagnosticsMap.size} files into IDE Problems tab from ${connectedServerUrl}.`);
     updateStatusBar();
     return totalMapped;
+}
+
+function findServerFindingForRange(fsPath, range) {
+    if (!fsPath) return null;
+    const norm = path.normalize(fsPath);
+    const list = serverFindingMetaByFile.get(norm) || [];
+    const targetLine = (range && range.start ? range.start.line + 1 : 1);
+    return list.find(f => {
+        const s = parseInt(f.line_start || f.line_number || 1, 10);
+        const e = parseInt(f.line_end || s, 10);
+        return targetLine >= s && targetLine <= e;
+    }) || list[0] || null;
+}
+
+function renderInlineTaintDecorations(editor) {
+    if (!editor || !taintSourceDeco || !taintFlowDeco || !taintSinkDeco) return;
+    const norm = path.normalize(editor.document.uri.fsPath || '');
+    const metas = serverFindingMetaByFile.get(norm) || [];
+    const srcRanges = [];
+    const flowRanges = [];
+    const sinkRanges = [];
+
+    for (const f of metas) {
+        const meta = f.metadata || f.details || {};
+        const sinkLn = Math.max(0, parseInt(f.line_start || 1, 10) - 1);
+        if (sinkLn < editor.document.lineCount) {
+            sinkRanges.push(editor.document.lineAt(sinkLn).range);
+        }
+        if (meta.source_line) {
+            const sLn = Math.max(0, parseInt(meta.source_line, 10) - 1);
+            if (sLn < editor.document.lineCount && sLn !== sinkLn) {
+                srcRanges.push(editor.document.lineAt(sLn).range);
+            }
+        }
+        if (Array.isArray(meta.flow_lines)) {
+            for (const fl of meta.flow_lines) {
+                const fLn = Math.max(0, parseInt(fl, 10) - 1);
+                if (fLn < editor.document.lineCount && fLn !== sinkLn && fLn !== (parseInt(meta.source_line || 0, 10) - 1)) {
+                    flowRanges.push(editor.document.lineAt(fLn).range);
+                }
+            }
+        }
+    }
+    editor.setDecorations(taintSourceDeco, srcRanges);
+    editor.setDecorations(taintFlowDeco, flowRanges);
+    editor.setDecorations(taintSinkDeco, sinkRanges);
+}
+
+async function applyVerifiedServerPatch(documentUriStr, range, findingId) {
+    if (!findingId) {
+        vscode.window.showWarningMessage('Sentinel: No server finding ID attached for verified patch.');
+        return;
+    }
+    const config = vscode.workspace.getConfiguration('sentinel');
+    const apiToken = config.get('apiToken');
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiToken) headers['Authorization'] = `Bearer ${apiToken.trim()}`;
+
+    const baseUrl = connectedApiBaseUrl || getServerCandidateUrls()[0];
+    try {
+        const fixUrl = buildApiUrl(baseUrl, `/api/v1/findings/${findingId}/fix`);
+        const res = await makeApiRequest(fixUrl, { method: 'POST', headers, body: '{}', timeout: 5000 });
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            vscode.window.showWarningMessage(`Sentinel: Fix endpoint returned HTTP ${res.statusCode}`);
+            return;
+        }
+        const data = JSON.parse(res.body);
+        const patches = data.patches || [];
+        if (patches.length === 0) {
+            vscode.window.showInformationMessage('Sentinel: No automated patch diff available for this rule yet.');
+            return;
+        }
+        const diff = String(patches[0].unified_diff || '');
+        const addLines = diff.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1));
+        if (addLines.length === 0) {
+            vscode.window.showInformationMessage(`Sentinel Fix Explanation: ${patches[0].explanation || diff}`);
+            return;
+        }
+        const uri = vscode.Uri.parse(documentUriStr);
+        const doc = await vscode.workspace.openTextDocument(uri);
+        const edit = new vscode.WorkspaceEdit();
+        const targetRange = doc.lineAt(range.start.line).range;
+        edit.replace(uri, targetRange, addLines.join('\n'));
+        await vscode.workspace.applyEdit(edit);
+        vscode.window.showInformationMessage(`Sentinel: Applied verified NexusFixer patch for ${findingId}.`);
+    } catch (err) {
+        vscode.window.showErrorMessage(`Sentinel Quick-Fix failed: ${err.message}`);
+    }
 }
 
 /**
@@ -1950,6 +2121,9 @@ function escapeMarkdown(str) {
 
 function deactivate() {
     if (diagnosticCollection) diagnosticCollection.clear();
+    if (taintSourceDeco) taintSourceDeco.dispose();
+    if (taintFlowDeco) taintFlowDeco.dispose();
+    if (taintSinkDeco) taintSinkDeco.dispose();
 }
 
 module.exports = {

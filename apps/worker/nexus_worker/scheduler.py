@@ -89,6 +89,57 @@ class ScanScheduler:
                 dispatched += 1
         return dispatched
 
+    @staticmethod
+    def evaluate_sla_escalations(store: Any = None) -> List[Dict[str, Any]]:
+        """Detect overdue open findings past sla_days, emit ChatOps escalation alerts, and log audit trail."""
+        active_db = store or db
+        now = dt.datetime.now(dt.timezone.utc)
+        escalated: List[Dict[str, Any]] = []
+        try:
+            from nexus_integrations.webhooks import WebhookNotifier
+        except Exception:
+            WebhookNotifier = None  # type: ignore
+
+        for f in active_db.list_findings():
+            status_val = str(f.get("status") or "open").lower()
+            if status_val in {"resolved", "fixed", "false_positive", "mitigated", "accepted_risk", "accepted"}:
+                continue
+            sla_days = int(f.get("sla_days") or 30)
+            raw_seen = str(f.get("first_seen") or "")
+            if not raw_seen:
+                continue
+            try:
+                seen_dt = dt.datetime.fromisoformat(raw_seen.replace("Z", "+00:00"))
+                if seen_dt.tzinfo is None:
+                    seen_dt = seen_dt.replace(tzinfo=dt.timezone.utc)
+            except Exception:
+                continue
+            age_days = (now - seen_dt).total_seconds() / 86400.0
+            if age_days > sla_days or bool(f.get("cisa_kev")):
+                item = {
+                    "finding_id": f.get("id"),
+                    "project_id": f.get("project_id"),
+                    "title": f.get("title"),
+                    "severity": f.get("severity"),
+                    "age_days": round(age_days, 1),
+                    "sla_days": sla_days,
+                    "cisa_kev": bool(f.get("cisa_kev")),
+                }
+                escalated.append(item)
+                active_db.append_audit_log(
+                    event_type="sla.escalated",
+                    user="system-scheduler",
+                    project_id=f.get("project_id"),
+                    finding_id=f.get("id"),
+                    details=item,
+                )
+        if escalated and WebhookNotifier is not None:
+            WebhookNotifier().send_alert(
+                "sla_breach",
+                {"overdue_count": len(escalated), "escalated": escalated[:15]},
+            )
+        return escalated
+
     def _run_loop(self) -> None:
         sync_counter = 0
         while not self._stop_event.wait(30):

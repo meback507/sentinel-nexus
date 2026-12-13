@@ -13,7 +13,9 @@ export default function FindingsWorkbenchPage() {
   const [sevFilter, setSevFilter] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [query, setQuery] = useState("");
-  const [codeTab, setCodeTab] = useState<"slice" | "diff">("slice");
+  const [codeTab, setCodeTab] = useState<"slice" | "diff" | "waf">("slice");
+  const [wafFmt, setWafFmt] = useState<"modsecurity" | "nginx" | "envoy">("modsecurity");
+  const [wafRule, setWafRule] = useState<{ format: string; description: string; rule_content: string } | null>(null);
   const [sliceLines, setSliceLines] = useState<Array<{ line: number; text: string; role: string }>>([]);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
   const [memories, setMemories] = useState<Array<{ id: string; kind: string; pattern_key: string; verdict_summary: string }>>([]);
@@ -107,6 +109,19 @@ export default function FindingsWorkbenchPage() {
       load();
     } catch (e) {
       setActionMsg(e instanceof Error ? e.message : "Verification Gate blocked patch");
+    }
+  };
+
+  const loadVirtualPatch = async (fid: string, fmt: "modsecurity" | "nginx" | "envoy" = wafFmt) => {
+    setWafFmt(fmt);
+    setCodeTab("waf");
+    try {
+      const res = await apiFetch<{ format: string; description: string; rule_content: string }>(
+        `/findings/${fid}/virtual-patch?format=${fmt}`
+      );
+      setWafRule(res);
+    } catch (e) {
+      setActionMsg(e instanceof Error ? e.message : "Could not generate virtual patch");
     }
   };
 
@@ -227,11 +242,41 @@ export default function FindingsWorkbenchPage() {
                   >
                     Diff of fix
                   </button>
+                  <button
+                    onClick={() => loadVirtualPatch(detail.id, wafFmt)}
+                    className={`px-2 py-0.5 rounded text-xs ${
+                      codeTab === "waf" ? "bg-primary text-primary-ink" : "border border-border text-ink-muted"
+                    }`}
+                  >
+                    WAF virtual patch
+                  </button>
                 </div>
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                {codeTab === "slice" ? (
+                {codeTab === "waf" ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs text-ink-muted">{wafRule?.description || "Defensive WAF filter rule"}</span>
+                      <div className="flex gap-1">
+                        {(["modsecurity", "nginx", "envoy"] as const).map((fmt) => (
+                          <button
+                            key={fmt}
+                            onClick={() => loadVirtualPatch(detail.id, fmt)}
+                            className={`px-2 py-0.5 rounded border text-[10px] font-mono uppercase ${
+                              wafFmt === fmt ? "border-primary bg-primary/10 text-primary font-semibold" : "border-border text-ink-muted"
+                            }`}
+                          >
+                            {fmt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <pre className="border border-border bg-paper p-3 text-xs font-mono overflow-x-auto">
+                      {wafRule?.rule_content || "Loading virtual patch rule..."}
+                    </pre>
+                  </div>
+                ) : codeTab === "slice" ? (
                   <div className="border border-border bg-paper font-mono text-xs overflow-x-auto">
                     {(sliceLines.length > 0
                       ? sliceLines

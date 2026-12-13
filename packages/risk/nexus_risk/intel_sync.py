@@ -354,3 +354,100 @@ class CISAService:
 
 epss_service = EPSSService()
 cisa_service = CISAService()
+
+
+class BlastRadiusSweeper:
+    """Org-wide Zero-Day & CISA KEV Sweeper across all project findings, SBOM packages, and code_vectors."""
+
+    @classmethod
+    def sweep_org(
+        cls,
+        store: Any,
+        *,
+        cve_id: Optional[str] = None,
+        package_name: Optional[str] = None,
+        token_query: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        norm_cve = cve_id.strip().upper() if cve_id else None
+        norm_pkg = package_name.strip().lower() if package_name else None
+        norm_tok = token_query.strip().lower() if token_query else None
+
+        in_kev, kev_meta = cisa_service.is_known_exploited(norm_cve) if norm_cve else (False, {})
+        projects = store.list_projects()
+        impacted: List[Dict[str, Any]] = []
+        total_finding_hits = 0
+        total_vector_hits = 0
+
+        for proj in projects:
+            pid = proj["id"]
+            p_findings = store.list_findings(project_id=pid)
+            f_hits = []
+            for f in p_findings:
+                matched = False
+                if norm_cve and (norm_cve == str(f.get("cve_id") or "").upper() or norm_cve in str(f.get("title") or "").upper()):
+                    matched = True
+                if norm_pkg and norm_pkg in str(f.get("package_name") or "").lower():
+                    matched = True
+                if norm_tok and (norm_tok in str(f.get("code_snippet") or "").lower() or norm_tok in str(f.get("title") or "").lower()):
+                    matched = True
+                if not (norm_cve or norm_pkg or norm_tok) and bool(f.get("cisa_kev")):
+                    matched = True
+                if matched:
+                    f_hits.append({
+                        "finding_id": f.get("id"),
+                        "title": f.get("title"),
+                        "severity": f.get("severity"),
+                        "cve_id": f.get("cve_id"),
+                        "package_name": f.get("package_name"),
+                        "reachability_status": f.get("reachability_status") or "UNKNOWN",
+                        "file_path": f.get("file_path"),
+                    })
+
+            vectors = store.list_code_vectors(pid) if hasattr(store, "list_code_vectors") else []
+            v_hits = []
+            for v in vectors:
+                blob = f"{v.get('symbol_name', '')} {v.get('snippet_preview', '')}".lower()
+                if (norm_tok and norm_tok in blob) or (norm_pkg and norm_pkg in blob):
+                    v_hits.append({
+                        "file_path": v.get("file_path"),
+                        "symbol": v.get("symbol_name"),
+                    })
+
+            if f_hits or v_hits:
+                total_finding_hits += len(f_hits)
+                total_vector_hits += len(v_hits)
+                impacted.append({
+                    "project_id": pid,
+                    "project_name": proj.get("name"),
+                    "exposure": proj.get("exposure", "internal"),
+                    "criticality": float(proj.get("criticality") or 1.0),
+                    "matching_findings": f_hits,
+                    "matching_code_vectors": v_hits,
+                    "blast_score": round(
+                        (len(f_hits) * 2.5 + len(v_hits) * 1.5)
+                        * (1.5 if str(proj.get("exposure", "")).lower() == "internet" else 1.0)
+                        * (2.0 if in_kev else 1.0),
+                        2,
+                    ),
+                })
+
+        impacted.sort(key=lambda x: x["blast_score"], reverse=True)
+        report = {
+            "query": {"cve_id": norm_cve, "package_name": norm_pkg, "token_query": norm_tok},
+            "cisa_kev": in_kev,
+            "kev_metadata": kev_meta,
+            "total_projects_scanned": len(projects),
+            "impacted_projects_count": len(impacted),
+            "total_finding_hits": total_finding_hits,
+            "total_code_vector_hits": total_vector_hits,
+            "impacted_services": impacted,
+        }
+        event_bus.publish(
+            DomainEvent(
+                event_type="intel.kev_blast_radius",
+                scan_id="org-sweep",
+                project_id="org",
+                payload={"cve": norm_cve, "impacted_projects": len(impacted), "finding_hits": total_finding_hits},
+            )
+        )
+        return report
