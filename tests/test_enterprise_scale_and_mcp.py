@@ -537,6 +537,10 @@ def test_oci_container_image_scanner_and_developer_scorecard_and_ui():
         assert sc["mttr_hours"] >= 11.0
         assert any(c["cwe"] == "CWE-89" for c in sc["coaching_lessons"])
 
+        vsix_resp = client.get("/api/v1/integrations/ide/extension.vsix", headers=hdrs)
+        assert vsix_resp.status_code == 200
+        assert vsix_resp.content[:2] == b"PK" and len(vsix_resp.content) > 1000
+
     web_root = Path(__file__).resolve().parents[1] / "apps" / "web" / "src"
     assert (web_root / "app" / "scorecard" / "page.tsx").is_file()
     appshell = (web_root / "components" / "AppShell.tsx").read_text(encoding="utf-8")
@@ -569,3 +573,123 @@ def test_git_url_workspace_cloning_in_pipeline():
         assert m_clone.call_args[0][0] == "https://github.com/acme/remote.git"
         assert m_clone.call_args[0][1] == "develop"
         m_clean.assert_called_once_with(str(cloned))
+
+
+def test_ui_llm_integration_settings_copilot_and_propose_fix():
+    from nexus_api.routers.integrations import apply_saved_llm_config
+    from nexus_llm.gateway import llm_gateway
+
+    prev_kms = os.environ.get("KMS_MASTER_KEY")
+    os.environ["KMS_MASTER_KEY"] = "test_kms_key_for_llm_ui_integration"
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            client, store, hdrs = _client_and_headers(tmpdir)
+            init_cfg = client.get("/api/v1/integrations/llm", headers=hdrs)
+            assert init_cfg.status_code == 200
+
+            missing_key_test = client.post(
+                "/api/v1/integrations/llm/test",
+                headers=hdrs,
+                json={"provider": "openai", "model": "gpt-4o-mini", "api_key": ""},
+            )
+            assert missing_key_test.status_code == 200
+            assert missing_key_test.json()["success"] is False
+
+            save_res = client.put(
+                "/api/v1/integrations/llm",
+                headers=hdrs,
+                json={
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "endpoint_url": "https://api.openai.com/v1",
+                    "api_key": "sk-live-synth-key9876",
+                    "monthly_budget_usd": 75.0,
+                    "redact_secrets": True,
+                    "default_policy": "external_ok",
+                },
+            )
+            assert save_res.status_code == 200
+            assert save_res.json()["saved"] is True
+            assert save_res.json()["api_key_masked"] == "••••9876"
+
+            get_res = client.get("/api/v1/integrations/llm", headers=hdrs).json()
+            assert get_res["provider"] == "openai"
+            assert get_res["has_api_key"] is True
+            assert "sk-live-synth-key9876" not in json.dumps(get_res)
+
+            # Simulate restart reload from DB Vault
+            llm_gateway.configure(provider="none", api_key="", model="none")
+            apply_saved_llm_config(store)
+            assert llm_gateway.provider == "openai"
+            assert llm_gateway.api_key == "sk-live-synth-key9876"
+
+            proj = client.post("/api/v1/projects", headers=hdrs, json={"name": "llm-fix-proj"}).json()
+            sid = store.create_scan(project_id=proj["id"], project_name="llm-fix-proj")
+            store.update_scan_results(
+                scan_id=sid,
+                project_id=proj["id"],
+                findings=[
+                    {
+                        "rule_id": "CMDI-01",
+                        "type": "sast",
+                        "severity": "HIGH",
+                        "cwe_id": "CWE-78",
+                        "title": "Command Injection",
+                        "file_path": "app.py",
+                        "line_start": 3,
+                        "code_snippet": "subprocess.run(cmd, shell=True)",
+                    }
+                ],
+            )
+            fid = store.list_findings(project_id=proj["id"])[0]["id"]
+
+            fix_resp_mock = MagicMock()
+            fix_resp_mock.status_code = 200
+            fix_resp_mock.json.return_value = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "patch_unified_diff": "--- app.py\n+++ app.py\n@@ -1 +1 @@\n-subprocess.run(cmd, shell=True)\n+subprocess.run([cmd], shell=False)\n",
+                                    "explanation": "Use list arguments with shell=False.",
+                                    "tests_to_add": ["Verify argv invocation"],
+                                    "risk_notes": "Low",
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 30},
+            }
+            cop_resp_mock = MagicMock()
+            cop_resp_mock.status_code = 200
+            cop_resp_mock.json.return_value = {
+                "choices": [{"message": {"content": json.dumps({"reply": "Replace shell=True with list args in app.py:3."})}}],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 18},
+            }
+
+            with patch("nexus_llm.gateway.requests.post", side_effect=[fix_resp_mock, cop_resp_mock]):
+                propose = client.post(f"/api/v1/findings/{fid}/fix", headers=hdrs)
+                cop = client.post(
+                    "/api/v1/copilot/chat",
+                    headers=hdrs,
+                    json={"query": "How do I fix Command Injection?", "project_id": proj["id"]},
+                )
+
+            assert propose.status_code == 200, propose.text
+            assert propose.json()["llm_provider"] == "openai"
+            assert propose.json()["patches"][0]["origin"] == "llm"
+            assert cop.status_code == 200, cop.text
+            assert "shell=True" in cop.json()["reply"]
+            assert cop.json()["provider"] == "openai"
+
+            settings_tsx = (Path(__file__).resolve().parents[1] / "apps" / "web" / "src" / "app" / "settings" / "page.tsx").read_text(encoding="utf-8")
+            assert "/integrations/llm" in settings_tsx
+            assert "Save & Activate LLM" in settings_tsx
+    finally:
+        llm_gateway.configure(provider="none", api_key="", model="qwen2.5-coder:7b", endpoint_url="")
+        if prev_kms is None:
+            os.environ.pop("KMS_MASTER_KEY", None)
+        else:
+            os.environ["KMS_MASTER_KEY"] = prev_kms

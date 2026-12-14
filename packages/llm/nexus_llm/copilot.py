@@ -48,22 +48,38 @@ class SecurityCopilotEngine:
         sasts = [f for f in findings if f.get("type") == "sast"]
 
         if gateway and llm_policy != LLMPolicy.NONE:
+            sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+            top_findings = sorted(
+                findings,
+                key=lambda x: sev_order.get(str(x.get("severity") or "MEDIUM").upper(), 5),
+            )[:6]
+            ctx_lines = [
+                f"- [{f.get('severity', 'HIGH')}] {f.get('title', 'Finding')} ({f.get('cwe_id') or 'CWE'}) at "
+                f"{f.get('file_path', '?')}:{f.get('line_start', 1)} | snippet={str(f.get('code_snippet') or '')[:140]}"
+                for f in top_findings
+            ]
             resp = gateway.complete(
                 LLMRequest(
                     template_id="copilot",
-                    system_prompt="Answer concisely in JSON {\"reply\": \"...\"} using only provided telemetry.",
+                    system_prompt=(
+                        "You are Sentinel Nexus AppSec Engineer. Answer concisely in JSON {\"reply\": \"...\"} "
+                        "with actionable, step-by-step secure code remediation recommendations grounded in the provided findings."
+                    ),
                     user_prompt=(
-                        f"Project={project_name}, total={len(findings)}, critical={len(criticals)}, "
-                        f"high={len(highs)}. Question: {message}"
+                        f"Project={project_name}, risk={project_risk_score}, total={len(findings)}, critical={len(criticals)}, "
+                        f"high={len(highs)}.\nTop findings:\n" + "\n".join(ctx_lines) + f"\n\nUser Question: {message}"
                     ),
                     output_schema={"required": ["reply"]},
                     project_id=project_id,
                     llm_policy=llm_policy,
+                    max_tokens=1024,
                 )
             )
             if resp.success and resp.content_json:
                 return {
                     "reply": resp.content_json["reply"],
+                    "provider": resp.provider,
+                    "model": resp.model,
                     "suggested_actions": [],
                     "citations": [],
                     "project_context": {

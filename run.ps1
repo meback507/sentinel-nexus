@@ -6,7 +6,7 @@ $env:PYTHONPATH = @(
     "packages/core", "packages/db", "packages/ingest", "packages/parse",
     "packages/detectors", "packages/rules", "packages/variants", "packages/ml",
     "packages/llm", "packages/risk", "packages/fix", "packages/integrations",
-    "packages/reports", "apps/api", "apps/worker", "apps/cli", "."
+    "packages/reports", "apps/api", "apps/worker", "apps/cli", "apps/mcp", "."
 ) -join ";"
 
 Write-Host "============================================================" -ForegroundColor Cyan

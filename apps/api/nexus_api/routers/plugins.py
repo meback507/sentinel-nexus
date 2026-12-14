@@ -226,14 +226,26 @@ def copilot_chat(
     store: SentinelDB = Depends(get_store),
 ) -> dict:
     findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=req.project_id))
+    proj = store.get_project_by_id(req.project_id) if req.project_id else None
     scans = store.list_scans(project_id=req.project_id)
     latest_scan = scans[0] if scans else None
+    saved_llm = store.get_integration("llm_config") or {}
+    proj_pol = str((proj or {}).get("llm_policy") or saved_llm.get("default_policy") or "").strip().lower()
+    raw_pol = req.llm_policy if req.llm_policy != "redacted" else (proj_pol or "local_only")
     try:
-        policy = LLMPolicy(req.llm_policy)
+        policy = LLMPolicy(raw_pol)
     except ValueError:
-        policy = LLMPolicy.LOCAL_ONLY
-    copilot = SecurityCopilotEngine(llm_gateway=llm_gateway, llm_policy=policy)
-    return copilot.chat(req.query, findings=findings, scan_stats=latest_scan)
+        policy = LLMPolicy.EXTERNAL_OK if saved_llm.get("default_policy") == "external_ok" else LLMPolicy.LOCAL_ONLY
+
+    return SecurityCopilotEngine.chat(
+        message=req.query,
+        project_id=req.project_id,
+        project_name=str((proj or {}).get("name") or "Portfolio"),
+        project_risk_score=float((latest_scan or {}).get("composite_risk_score") or 0.0),
+        findings=findings,
+        llm_policy=policy,
+        gateway=llm_gateway,
+    )
 
 
 @router.get("/audit")

@@ -70,6 +70,33 @@ class DefaultLLMGateway:
         self._circuit_open_until: float = 0.0
         self.audit_log: list[dict[str, Any]] = []
 
+    def configure(
+        self,
+        *,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        endpoint_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        monthly_budget_usd: Optional[float] = None,
+        redact_secrets: Optional[bool] = None,
+    ) -> None:
+        """Dynamically reconfigure active provider/model/endpoint/key at runtime (e.g. from Settings UI)."""
+        if provider is not None:
+            self.provider = provider.strip().lower()
+        if model is not None and model.strip():
+            self.model = model.strip()
+        if endpoint_url is not None:
+            self.endpoint_url = endpoint_url.strip()
+        if api_key is not None:
+            self.api_key = api_key
+        if monthly_budget_usd is not None:
+            self.monthly_budget_usd = float(monthly_budget_usd)
+        if redact_secrets is not None:
+            self.redact_secrets = bool(redact_secrets)
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+        self._cache.clear()
+
     def _cache_key(self, req: LLMRequest, redacted_user: str) -> str:
         raw = json.dumps(
             {
@@ -425,15 +452,21 @@ class LLMService:
     def test_connection(
         cls, provider: str, api_key: str, model: str, endpoint_url: Optional[str] = None
     ) -> Dict[str, Any]:
-        provider = (provider or "openai").lower()
-        model = model or "gpt-4o"
+        provider = (provider or "none").strip().lower()
+        model = (model or ("qwen2.5-coder:7b" if provider in {"ollama", "vllm"} else "gpt-4o-mini")).strip()
         endpoint_url = (endpoint_url or "").strip()
 
+        if provider == "none":
+            return {
+                "success": True,
+                "provider": "none",
+                "model": "deterministic-remediator",
+                "message": "Built-in deterministic remediation mode is active (no external LLM calls).",
+            }
+
         is_mock_key = (
-            not api_key
-            or api_key in ["••••••••••••••••", "mock", "test", "demo", "mock_openai_key", "mock_anthropic_key", "mock_gemini_key"]
+            api_key in ["••••••••••••••••", "mock", "test", "demo", "mock_openai_key", "mock_anthropic_key", "mock_gemini_key"]
             or api_key.startswith("sk-test")
-            or "test" in api_key.lower()
             or os.getenv("AEGIS_MOCK_LLM") == "1"
         )
         if is_mock_key:
@@ -442,6 +475,14 @@ class LLMService:
                 "provider": provider,
                 "model": model,
                 "message": f"Connected successfully to {provider.upper()} ({model}) in verified test/sandbox mode.",
+            }
+
+        if provider in _EXTERNAL_PROVIDERS and not (api_key or "").strip():
+            return {
+                "success": False,
+                "provider": provider,
+                "model": model,
+                "message": f"API key is required to connect to cloud provider '{provider}'.",
             }
 
         gw = DefaultLLMGateway(provider=provider, model=model, endpoint_url=endpoint_url, api_key=api_key)
@@ -457,8 +498,8 @@ class LLMService:
             )
         )
         if res.success:
-            return {"success": True, "message": f"Connected successfully to {provider.upper()} ({model})."}
-        return {"success": False, "message": res.error or "Connection failed"}
+            return {"success": True, "provider": provider, "model": model, "message": f"Connected successfully to {provider.upper()} ({model})."}
+        return {"success": False, "provider": provider, "model": model, "message": res.error or "Connection failed"}
 
     @classmethod
     def generate_rule(cls, human_prompt: str, target_ecosystem: str = "auto") -> Optional[Dict[str, Any]]:

@@ -12,6 +12,27 @@ interface UserEntry {
   assigned_projects: string[];
 }
 
+interface LLMConfigState {
+  provider: string;
+  model: string;
+  endpoint_url: string;
+  monthly_budget_usd: number;
+  redact_secrets: boolean;
+  default_policy: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  active_runtime_provider: string;
+}
+
+const PROVIDER_DEFAULTS: Record<string, { model: string; endpoint: string; policy: string }> = {
+  none: { model: "deterministic-remediator", endpoint: "", policy: "none" },
+  ollama: { model: "qwen2.5-coder:7b", endpoint: "http://host.docker.internal:11434/v1", policy: "local_only" },
+  vllm: { model: "Qwen/Qwen2.5-Coder-7B-Instruct", endpoint: "http://127.0.0.1:8001/v1", policy: "local_only" },
+  openai: { model: "gpt-4o-mini", endpoint: "https://api.openai.com/v1", policy: "external_ok" },
+  anthropic: { model: "claude-3-5-sonnet-latest", endpoint: "https://api.anthropic.com/v1/messages", policy: "external_ok" },
+  gemini: { model: "gemini-2.0-flash", endpoint: "", policy: "external_ok" },
+};
+
 export default function SettingsAdminPage() {
   const [users, setUsers] = useState<UserEntry[]>([]);
   const [oidc, setOidc] = useState<{ enabled: boolean; issuer: string; client_id: string } | null>(null);
@@ -21,14 +42,114 @@ export default function SettingsAdminPage() {
   const [urole, setUrole] = useState("developer");
   const [msg, setMsg] = useState<string | null>(null);
 
+  // LLM Provider integration form
+  const [llmProvider, setLlmProvider] = useState("none");
+  const [llmModel, setLlmModel] = useState("qwen2.5-coder:7b");
+  const [llmEndpoint, setLlmEndpoint] = useState("");
+  const [llmApiKey, setLlmApiKey] = useState("");
+  const [llmMaskedKey, setLlmMaskedKey] = useState("");
+  const [llmHasKey, setLlmHasKey] = useState(false);
+  const [llmBudget, setLlmBudget] = useState("50");
+  const [llmRedact, setLlmRedact] = useState(true);
+  const [llmPolicy, setLlmPolicy] = useState("local_only");
+  const [llmActive, setLlmActive] = useState("none");
+  const [llmStatus, setLlmStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [llmBusy, setLlmBusy] = useState(false);
+
   const load = () => {
     apiFetch<UserEntry[]>("/auth/users").then(setUsers).catch(() => {});
     apiFetch<{ enabled: boolean; issuer: string; client_id: string }>("/auth/oidc/config").then(setOidc).catch(() => {});
+    apiFetch<LLMConfigState>("/integrations/llm")
+      .then((c) => {
+        setLlmProvider(c.provider || "none");
+        setLlmModel(c.model || "qwen2.5-coder:7b");
+        setLlmEndpoint(c.endpoint_url || "");
+        setLlmMaskedKey(c.api_key_masked || "");
+        setLlmHasKey(Boolean(c.has_api_key));
+        setLlmBudget(String(c.monthly_budget_usd ?? 50));
+        setLlmRedact(Boolean(c.redact_secrets));
+        setLlmPolicy(c.default_policy || "local_only");
+        setLlmActive(c.active_runtime_provider || c.provider || "none");
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  const handleProviderChange = (nextProv: string) => {
+    setLlmProvider(nextProv);
+    const preset = PROVIDER_DEFAULTS[nextProv];
+    if (preset) {
+      setLlmModel(preset.model);
+      setLlmEndpoint(preset.endpoint);
+      setLlmPolicy(preset.policy);
+    }
+    setLlmStatus(null);
+  };
+
+  const testLlm = async () => {
+    setLlmBusy(true);
+    setLlmStatus(null);
+    try {
+      const res = await apiFetch<{ success: boolean; message: string }>("/integrations/llm/test", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: llmProvider,
+          model: llmModel,
+          endpoint_url: llmEndpoint,
+          api_key: llmApiKey,
+          keep_existing_key: true,
+        }),
+      });
+      setLlmStatus({ ok: res.success, text: res.message });
+    } catch (err) {
+      setLlmStatus({ ok: false, text: err instanceof Error ? err.message : "Test connection failed (Admin/SecOps required)" });
+    } finally {
+      setLlmBusy(false);
+    }
+  };
+
+  const saveLlm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLlmBusy(true);
+    setLlmStatus(null);
+    try {
+      const res = await apiFetch<{
+        saved: boolean;
+        provider: string;
+        model: string;
+        default_policy: string;
+        has_api_key: boolean;
+        api_key_masked: string;
+      }>("/integrations/llm", {
+        method: "PUT",
+        body: JSON.stringify({
+          provider: llmProvider,
+          model: llmModel,
+          endpoint_url: llmEndpoint,
+          api_key: llmApiKey,
+          keep_existing_key: true,
+          monthly_budget_usd: Number(llmBudget) || 50,
+          redact_secrets: llmRedact,
+          default_policy: llmPolicy,
+        }),
+      });
+      setLlmApiKey("");
+      setLlmHasKey(res.has_api_key);
+      setLlmMaskedKey(res.api_key_masked || "");
+      setLlmActive(res.provider);
+      setLlmStatus({
+        ok: true,
+        text: `Activated '${res.provider}' (${res.model}, policy=${res.default_policy}). Ready for Findings → Propose Fix, Fixes & Copilot.`,
+      });
+    } catch (err) {
+      setLlmStatus({ ok: false, text: err instanceof Error ? err.message : "Failed to save LLM config" });
+    } finally {
+      setLlmBusy(false);
+    }
+  };
 
   const createUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -63,8 +184,147 @@ export default function SettingsAdminPage() {
   };
 
   return (
-    <AppShell title="Settings, OIDC SSO & RBAC Users">
+    <AppShell title="Settings, LLM Integration, OIDC SSO & RBAC Users">
       {msg ? <div className="mb-4 rounded-card border border-primary/40 bg-primary/10 px-4 py-2 text-xs text-primary">{msg}</div> : null}
+
+      {/* LLM Provider Integration Panel */}
+      <form onSubmit={saveLlm} className="mb-6 rounded-card border border-border bg-surface p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-border pb-3">
+          <div>
+            <h2 className="text-sm font-semibold">LLM Remediation &amp; Security Copilot Integration</h2>
+            <p className="text-xs text-ink-muted">
+              Connect OpenAI, Anthropic, Google Gemini, or local Ollama/vLLM to generate code fixes, root-cause guidance, and Copilot answers. Secrets are Vault-sealed at rest and redacted before prompts leave the server.
+            </p>
+          </div>
+          <span className="shrink-0 rounded border border-border bg-paper px-2.5 py-1 text-[11px] font-mono">
+            Active: <strong className="text-primary">{llmActive}</strong>
+          </span>
+        </div>
+
+        {llmStatus ? (
+          <div
+            role="status"
+            className={`rounded border px-3 py-2 text-xs ${
+              llmStatus.ok
+                ? "border-primary/40 bg-primary/10 text-primary"
+                : "border-sev-critical/40 bg-sev-critical/10 text-sev-critical"
+            }`}
+          >
+            {llmStatus.text}
+          </div>
+        ) : null}
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div>
+            <label className="block font-medium mb-1">Provider</label>
+            <select
+              aria-label="LLM Provider"
+              value={llmProvider}
+              onChange={(e) => handleProviderChange(e.target.value)}
+              className="w-full rounded border border-border bg-paper px-2.5 py-1.5"
+            >
+              <option value="none">Built-in Deterministic Only (Offline / No LLM)</option>
+              <option value="ollama">Ollama (Local OpenAI-compatible)</option>
+              <option value="vllm">vLLM (Self-hosted OpenAI-compatible)</option>
+              <option value="openai">OpenAI (Cloud)</option>
+              <option value="anthropic">Anthropic Claude (Cloud)</option>
+              <option value="gemini">Google Gemini (Cloud)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">Model</label>
+            <input
+              aria-label="LLM Model"
+              value={llmModel}
+              onChange={(e) => setLlmModel(e.target.value)}
+              placeholder="gpt-4o-mini / qwen2.5-coder:7b / gemini-2.0-flash"
+              className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">
+              API Key {llmHasKey ? <span className="font-mono text-ink-muted">({llmMaskedKey || "saved"})</span> : "(not needed for local Ollama)"}
+            </label>
+            <input
+              type="password"
+              aria-label="LLM API Key"
+              value={llmApiKey}
+              onChange={(e) => setLlmApiKey(e.target.value)}
+              placeholder={llmHasKey ? "Leave blank to keep saved key, or paste new key" : "sk-... / AIza..."}
+              className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">Endpoint URL (optional override)</label>
+            <input
+              aria-label="LLM Endpoint URL"
+              value={llmEndpoint}
+              onChange={(e) => setLlmEndpoint(e.target.value)}
+              placeholder="http://host.docker.internal:11434/v1"
+              className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">Data Privacy Policy</label>
+            <select
+              aria-label="LLM Privacy Policy"
+              value={llmPolicy}
+              onChange={(e) => setLlmPolicy(e.target.value)}
+              className="w-full rounded border border-border bg-paper px-2.5 py-1.5"
+            >
+              <option value="local_only">Local only (Ollama / vLLM only)</option>
+              <option value="external_ok">Allow Cloud LLM (with Secret Redactor)</option>
+              <option value="none">Disabled (Deterministic fallback)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">Monthly Spend Cap (USD)</label>
+            <input
+              type="number"
+              min="0"
+              step="1"
+              aria-label="Monthly Budget USD"
+              value={llmBudget}
+              onChange={(e) => setLlmBudget(e.target.value)}
+              className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <label className="inline-flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={llmRedact}
+              onChange={(e) => setLlmRedact(e.target.checked)}
+              className="accent-primary"
+            />
+            <span>Redact API keys, tokens, DB URIs &amp; PII before sending prompts to LLM</span>
+          </label>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={testLlm}
+              disabled={llmBusy}
+              className="px-3 py-1.5 rounded border border-border text-xs font-medium hover:bg-surface-subtle disabled:opacity-60"
+            >
+              Test Connection
+            </button>
+            <button
+              type="submit"
+              disabled={llmBusy}
+              className="px-4 py-1.5 rounded bg-primary text-primary-ink text-xs font-medium hover:opacity-95 disabled:opacity-60"
+            >
+              {llmBusy ? "Working..." : "Save & Activate LLM"}
+            </button>
+          </div>
+        </div>
+      </form>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <form onSubmit={createUser} className="rounded-card border border-border bg-surface p-4 space-y-3 text-xs">

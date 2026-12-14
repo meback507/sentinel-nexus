@@ -199,11 +199,16 @@ export function AppShell({
   const askCopilot = async () => {
     setCopilotReply("Analyzing findings context...");
     try {
-      const res = await apiFetch<{ answer?: string; summary?: string }>("/copilot/chat", {
-        method: "POST",
-        body: JSON.stringify({ query: copilotQuery, project_id: activeProjectId || undefined }),
-      });
-      setCopilotReply(res.answer || res.summary || JSON.stringify(res, null, 2));
+      const res = await apiFetch<{ reply?: string; answer?: string; summary?: string; provider?: string; model?: string }>(
+        "/copilot/chat",
+        {
+          method: "POST",
+          body: JSON.stringify({ query: copilotQuery, project_id: activeProjectId || undefined }),
+        }
+      );
+      const body = res.reply || res.answer || res.summary || JSON.stringify(res, null, 2);
+      const header = res.provider && res.model ? `[${res.provider} · ${res.model}]\n\n` : "";
+      setCopilotReply(header + body);
     } catch (err) {
       setCopilotReply(err instanceof Error ? err.message : "Copilot query failed");
     }

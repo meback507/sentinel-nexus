@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from nexus_api.deps import get_current_actor, get_store, require_action
@@ -43,7 +45,206 @@ class ChatOpsCardRequest(BaseModel):
     callback_url: str = "/api/v1/integrations/webhooks/chatops/action"
 
 
+class LLMConfigRequest(BaseModel):
+    provider: str = "none"
+    model: str = "qwen2.5-coder:7b"
+    endpoint_url: str = ""
+    api_key: str = ""
+    keep_existing_key: bool = True
+    monthly_budget_usd: float = 50.0
+    redact_secrets: bool = True
+    default_policy: str = "local_only"
+
+
+def apply_saved_llm_config(store: SentinelDB) -> None:
+    """Load persisted Vault-encrypted LLM configuration from DB into active gateway."""
+    from nexus_integrations.vault import VaultManager
+    from nexus_llm.gateway import LLMService, llm_gateway
+
+    saved = store.get_integration("llm_config")
+    if not isinstance(saved, dict) or not saved.get("provider"):
+        return
+    api_key = ""
+    sealed = str(saved.get("api_key_sealed") or "")
+    if sealed:
+        try:
+            api_key = VaultManager().unseal_secret(sealed)
+        except Exception:
+            api_key = ""
+    provider = str(saved.get("provider") or "none").lower()
+    model = str(saved.get("model") or "qwen2.5-coder:7b")
+    endpoint_url = str(saved.get("endpoint_url") or "")
+    budget = float(saved.get("monthly_budget_usd") or 50.0)
+    redact = bool(saved.get("redact_secrets", True))
+    llm_gateway.configure(
+        provider=provider,
+        model=model,
+        endpoint_url=endpoint_url,
+        api_key=api_key,
+        monthly_budget_usd=budget,
+        redact_secrets=redact,
+    )
+    LLMService.set_config({
+        "enabled": provider != "none",
+        "provider": provider,
+        "model": model,
+        "endpoint_url": endpoint_url,
+        "api_key": api_key,
+    })
+
+
+def _mask_secret(val: str) -> str:
+    if not val:
+        return ""
+    return f"••••{val[-4:]}" if len(val) >= 4 else "••••"
+
+
+@router.get("/integrations/llm")
+def get_llm_integration_config(
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    from nexus_llm.gateway import llm_gateway
+
+    saved = store.get_integration("llm_config") or {}
+    has_key = bool(saved.get("api_key_sealed") or llm_gateway.api_key)
+    masked = str(saved.get("api_key_masked") or (_mask_secret(llm_gateway.api_key) if llm_gateway.api_key else ""))
+    return {
+        "provider": saved.get("provider") or llm_gateway.provider or "none",
+        "model": saved.get("model") or llm_gateway.model or "qwen2.5-coder:7b",
+        "endpoint_url": saved.get("endpoint_url") if "endpoint_url" in saved else llm_gateway.endpoint_url,
+        "monthly_budget_usd": float(saved.get("monthly_budget_usd") or llm_gateway.monthly_budget_usd),
+        "redact_secrets": bool(saved.get("redact_secrets", llm_gateway.redact_secrets)),
+        "default_policy": str(saved.get("default_policy") or ("external_ok" if llm_gateway.provider in {"openai", "anthropic", "gemini"} else "local_only")),
+        "has_api_key": has_key,
+        "api_key_masked": masked,
+        "active_runtime_provider": llm_gateway.provider,
+    }
+
+
+@router.put("/integrations/llm")
+def update_llm_integration_config(
+    req: LLMConfigRequest,
+    actor: ActorContext = Depends(require_action("integrations:write")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    from nexus_integrations.vault import VaultManager
+    from nexus_llm.gateway import LLMService, llm_gateway
+
+    prev = store.get_integration("llm_config") or {}
+    vault = VaultManager()
+    raw_key = req.api_key.strip()
+    if raw_key:
+        sealed_key = vault.seal_secret(raw_key)
+        masked_key = _mask_secret(raw_key)
+        effective_key = raw_key
+    elif req.keep_existing_key and prev.get("api_key_sealed"):
+        sealed_key = str(prev["api_key_sealed"])
+        masked_key = str(prev.get("api_key_masked") or "••••")
+        try:
+            effective_key = vault.unseal_secret(sealed_key)
+        except Exception:
+            effective_key = llm_gateway.api_key
+    else:
+        sealed_key = ""
+        masked_key = ""
+        effective_key = ""
+
+    provider = req.provider.strip().lower()
+    policy = req.default_policy.strip().lower()
+    if policy not in {"none", "local_only", "external_ok"}:
+        policy = "external_ok" if provider in {"openai", "anthropic", "gemini"} else "local_only"
+
+    payload = {
+        "provider": provider,
+        "model": req.model.strip() or "qwen2.5-coder:7b",
+        "endpoint_url": req.endpoint_url.strip(),
+        "api_key_sealed": sealed_key,
+        "api_key_masked": masked_key,
+        "monthly_budget_usd": max(0.0, float(req.monthly_budget_usd)),
+        "redact_secrets": bool(req.redact_secrets),
+        "default_policy": policy,
+    }
+    store.set_integration("llm_config", payload)
+    llm_gateway.configure(
+        provider=provider,
+        model=payload["model"],
+        endpoint_url=payload["endpoint_url"],
+        api_key=effective_key,
+        monthly_budget_usd=payload["monthly_budget_usd"],
+        redact_secrets=payload["redact_secrets"],
+    )
+    LLMService.set_config({
+        "enabled": provider != "none",
+        "provider": provider,
+        "model": payload["model"],
+        "endpoint_url": payload["endpoint_url"],
+        "api_key": effective_key,
+    })
+    store.append_audit_log(
+        event_type="integration.llm_updated",
+        user=actor.username,
+        user_id=actor.user_id,
+        org_id=actor.org_id,
+        details={"provider": provider, "model": payload["model"], "default_policy": policy},
+    )
+    return {
+        "saved": True,
+        "provider": provider,
+        "model": payload["model"],
+        "endpoint_url": payload["endpoint_url"],
+        "default_policy": policy,
+        "has_api_key": bool(sealed_key),
+        "api_key_masked": masked_key,
+    }
+
+
+@router.post("/integrations/llm/test")
+def test_llm_integration_connection(
+    req: LLMConfigRequest,
+    actor: ActorContext = Depends(require_action("integrations:write")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    from nexus_integrations.vault import VaultManager
+    from nexus_llm.gateway import LLMService, llm_gateway
+
+    raw_key = req.api_key.strip()
+    if not raw_key and req.keep_existing_key:
+        prev = store.get_integration("llm_config") or {}
+        if prev.get("api_key_sealed"):
+            try:
+                raw_key = VaultManager().unseal_secret(str(prev["api_key_sealed"]))
+            except Exception:
+                raw_key = llm_gateway.api_key
+        else:
+            raw_key = llm_gateway.api_key
+    return LLMService.test_connection(
+        provider=req.provider,
+        api_key=raw_key,
+        model=req.model,
+        endpoint_url=req.endpoint_url,
+    )
+
+
 # ── Static webhook routes registered FIRST (fixes route shadowing) ───────
+@router.get("/integrations/ide/extension.vsix")
+def download_ide_extension_vsix(actor: ActorContext = Depends(get_current_actor)) -> FileResponse:
+    """Download the Sentinel Nexus VS Code / Cursor / Antigravity .vsix extension bundle."""
+    repo_root = Path(__file__).resolve().parents[4]
+    candidates = [
+        repo_root / "apps" / "ide-vscode" / "sentinel-appsec-ide-1.0.0.vsix",
+        repo_root / "ide-extension" / "sentinel-appsec-ide-1.0.0.vsix",
+    ]
+    vsix_path = next((p for p in candidates if p.is_file()), None)
+    if not vsix_path:
+        raise HTTPException(status_code=404, detail="IDE extension VSIX package not found on server")
+    return FileResponse(
+        path=str(vsix_path),
+        media_type="application/vsix",
+        filename="sentinel-appsec-ide-1.0.0.vsix",
+    )
+
+
 @router.get("/integrations/webhooks")
 def get_webhooks(
     actor: ActorContext = Depends(require_action("integrations:read")),

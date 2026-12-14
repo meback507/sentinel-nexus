@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, getApiOrigin, getAuthToken } from "@/lib/api";
 
 export default function IntegrationsPage() {
   const [webhooks, setWebhooks] = useState<Record<string, unknown> | null>(null);
@@ -66,6 +66,28 @@ export default function IntegrationsPage() {
     }
   };
 
+  const downloadVsix = () => {
+    setActionMsg(null);
+    const tok = getAuthToken();
+    fetch(`${getApiOrigin()}/api/v1/integrations/ide/extension.vsix`, {
+      headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.blob();
+      })
+      .then((blob) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "sentinel-appsec-ide-1.0.0.vsix";
+        a.click();
+        URL.revokeObjectURL(url);
+        setActionMsg("Downloaded sentinel-appsec-ide-1.0.0.vsix — install with `code --install-extension sentinel-appsec-ide-1.0.0.vsix`.");
+      })
+      .catch((err) => setActionMsg(err instanceof Error ? err.message : "VSIX download failed (sign in first)"));
+  };
+
   return (
     <AppShell title="Integrations, PR Gate Bot, SLA & ChatOps">
       <div className="mb-4 flex flex-wrap gap-2">
@@ -86,6 +108,27 @@ export default function IntegrationsPage() {
       {actionMsg ? (
         <div className="mb-4 rounded-card border border-primary/40 bg-primary/10 px-4 py-2 text-xs text-primary">{actionMsg}</div>
       ) : null}
+
+      <div className="mb-6 rounded-card border border-border bg-surface p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h2 className="text-sm font-semibold">IDE Extension (VS Code / Cursor / Antigravity) &amp; AI Agent MCP</h2>
+          <p className="text-xs text-ink-muted">
+            Live Source → Flow → Sink gutter taint traces, P(FP) reasoning on hover, verified NexusFixer Code Actions (Ctrl+.), and pre-write MCP guardrails.
+          </p>
+          <div className="flex flex-wrap gap-2 pt-1 font-mono text-[11px] text-ink-muted">
+            <span className="rounded border border-border bg-paper px-2 py-0.5">code --install-extension sentinel-appsec-ide-1.0.0.vsix</span>
+            <span className="rounded border border-border bg-paper px-2 py-0.5">python -m nexus_mcp.server</span>
+          </div>
+        </div>
+        <div className="shrink-0">
+          <button
+            onClick={downloadVsix}
+            className="px-3.5 py-2 rounded bg-primary text-primary-ink text-xs font-medium hover:opacity-95"
+          >
+            Download IDE Plugin (.vsix)
+          </button>
+        </div>
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-6">
         <div className="rounded-card border border-border bg-surface p-4">

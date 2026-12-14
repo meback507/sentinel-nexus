@@ -139,6 +139,21 @@ def list_findings(
     return {"total": total, "limit": limit, "offset": offset, "items": visible[offset : offset + limit]}
 
 
+def _resolve_effective_llm_policy(proj: dict, store: SentinelDB) -> LLMPolicy:
+    raw = str(proj.get("llm_policy") or "").strip().lower()
+    if raw in {"none", "disabled"}:
+        return LLMPolicy.NONE
+    if raw == "external_ok":
+        return LLMPolicy.EXTERNAL_OK
+    saved = store.get_integration("llm_config") or {}
+    cfg_pol = str(saved.get("default_policy") or "").strip().lower()
+    if cfg_pol == "external_ok":
+        return LLMPolicy.EXTERNAL_OK
+    if cfg_pol == "none":
+        return LLMPolicy.NONE
+    return LLMPolicy.LOCAL_ONLY
+
+
 @router.post("/batch-pr")
 def create_batch_fix_pr(
     req: BatchPRRequest,
@@ -165,7 +180,7 @@ def create_batch_fix_pr(
             line_start=1,
             line_end=max(1, len((dom.code_snippet or "").splitlines())),
         )
-        fixer = NexusFixer(llm_gateway=llm_gateway, llm_policy=LLMPolicy.LOCAL_ONLY)
+        fixer = NexusFixer(llm_gateway=llm_gateway, llm_policy=_resolve_effective_llm_policy(proj, store))
         fixer.register_finding(dom)
         patches = fixer.propose(dom, cslice)
         if not patches:
@@ -435,6 +450,8 @@ def propose_fix(
     store: SentinelDB = Depends(get_store),
 ) -> dict:
     finding = assert_finding_access(actor, finding_id, store, action="fix:propose")
+    proj = store.get_project_by_id(str(finding.get("project_id") or "")) or {}
+    policy = _resolve_effective_llm_policy(proj, store)
     dom_finding = _dict_to_domain_finding(finding)
     cslice = CodeSlicer.slice_from_content(
         file_path=dom_finding.file_path,
@@ -442,10 +459,15 @@ def propose_fix(
         line_start=1,
         line_end=max(1, len((dom_finding.code_snippet or "").splitlines())),
     )
-    fixer = NexusFixer(llm_gateway=llm_gateway, llm_policy=LLMPolicy.LOCAL_ONLY)
+    fixer = NexusFixer(llm_gateway=llm_gateway, llm_policy=policy)
     fixer.register_finding(dom_finding)
     patches = fixer.propose(dom_finding, cslice)
-    return {"finding_id": finding_id, "patches": [p.model_dump() for p in patches]}
+    return {
+        "finding_id": finding_id,
+        "llm_provider": llm_gateway.provider,
+        "llm_policy": policy.value,
+        "patches": [p.model_dump() for p in patches],
+    }
 
 
 @router.post("/{finding_id}/apply-fix")
@@ -463,7 +485,8 @@ def apply_fix(
         raise HTTPException(status_code=400, detail="Local workspace_path required to verify patch")
 
     diff = req.diff_unified
-    fixer = NexusFixer(llm_gateway=llm_gateway, llm_policy=LLMPolicy.LOCAL_ONLY)
+    policy = _resolve_effective_llm_policy(proj, store)
+    fixer = NexusFixer(llm_gateway=llm_gateway, llm_policy=policy)
     fixer.register_finding(dom_finding)
     if not diff:
         cslice = CodeSlicer.slice_from_content(
@@ -490,7 +513,7 @@ def apply_fix(
         scan_id=dom_finding.scan_id,
         workspace_path=workspace,
         languages={dom_finding.language or "python"},
-        llm_policy=LLMPolicy.LOCAL_ONLY,
+        llm_policy=policy,
         exposure=Exposure.INTERNAL,
     )
     verification = fixer.verify(patch, ctx)

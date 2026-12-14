@@ -373,5 +373,17 @@ class AppSecPlaygroundEngine:
         passed = any(k in low for k in ("execute(", "realpath", "is_private", "hs256", "<untrusted", "<code>")) and "f\"" not in low
         return {"success": True, "simulated": True, "challenge_id": challenge_id, "passed": passed, "message": "Mitigation pattern detected." if passed else "Vulnerable pattern still present."}
 
+    @classmethod
+    def evaluate_snippet(cls, code: str, language: str = "python") -> Dict[str, Any]:
+        """Scan an interactive sandbox snippet live via SAST + Secrets detectors."""
+        from nexus_detectors.sast import SASTEngine
+        from nexus_detectors.secrets import SecretScanner
+
+        ext = ".js" if language in {"javascript", "js"} else ".ts" if language in {"typescript", "ts"} else ".java" if language == "java" else ".py"
+        sast_hits = SASTEngine().scan_content(code or "", f"playground{ext}", language=language)
+        sec_hits = SecretScanner().scan_content(code or "", f"playground{ext}")
+        hits = sast_hits + sec_hits
+        return {"language": language, "clean": len(hits) == 0, "findings_count": len(hits), "findings": hits}
+
 
 rasp_engine = RASPEngine()

@@ -86,12 +86,17 @@ export default function FindingsWorkbenchPage() {
   const handleProposeFix = async (fid: string) => {
     setActionMsg(null);
     try {
-      const res = await apiFetch<{ patches: Array<{ id: string; unified_diff: string; explanation: string }> }>(
-        `/findings/${fid}/fix`,
-        { method: "POST" }
-      );
-      setPatches(res.patches || []);
+      const res = await apiFetch<{
+        llm_provider?: string;
+        patches: Array<{ id: string; unified_diff: string; explanation: string; origin?: string }>;
+      }>(`/findings/${fid}/fix`, { method: "POST" });
+      const list = res.patches || [];
+      setPatches(list);
       setCodeTab("diff");
+      if (list.length > 0) {
+        const src = list[0].origin === "llm" ? `live LLM (${res.llm_provider || "configured"})` : "built-in safe synthesizer";
+        setActionMsg(`Patch synthesized via ${src}. Review diff and click 'Verify & open PR'.`);
+      }
     } catch (e) {
       setActionMsg(e instanceof Error ? e.message : "Could not synthesize fix");
     }

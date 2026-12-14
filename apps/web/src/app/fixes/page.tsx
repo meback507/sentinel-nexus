@@ -31,10 +31,19 @@ export default function FixesWorkbenchPage() {
   const synthesize = async () => {
     if (!selected) return;
     setErrMsg(null);
+    setBatchMsg(null);
     setVerifyRes(null);
     try {
-      const res = await apiFetch<{ patches: Array<{ unified_diff: string }> }>(`/findings/${selected.id}/fix`, { method: "POST" });
-      setDiffText(res.patches?.[0]?.unified_diff || "");
+      const res = await apiFetch<{
+        llm_provider?: string;
+        patches: Array<{ unified_diff: string; explanation?: string; origin?: string }>;
+      }>(`/findings/${selected.id}/fix`, { method: "POST" });
+      const p = res.patches?.[0];
+      setDiffText(p?.unified_diff || "");
+      if (p) {
+        const src = p.origin === "llm" ? `LLM (${res.llm_provider || "live"})` : "deterministic synthesizer";
+        setBatchMsg(`Recommendation (${src}): ${p.explanation || "Patch ready to verify."}`);
+      }
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : "Could not propose fix");
     }

@@ -38,6 +38,7 @@ ROOT_DIR = Path(__file__).resolve().parents[3]
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
+    integrations.apply_saved_llm_config(db)
     if os.environ.get("NEXUS_DISABLE_SCHEDULER", "false").lower() != "true":
         scan_scheduler.start()
     try:

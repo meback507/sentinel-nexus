@@ -15,8 +15,17 @@ services:
       - SENTINEL_DB_PATH=/app/data/sentinel.db
       - WORKERS=${WORKERS:-1}
       - JWT_SECRET=${JWT_SECRET:-}
+      - KMS_MASTER_KEY=${KMS_MASTER_KEY:-sentinel_docker_local_kms_key}
       - LOCAL_ADMIN_BOOTSTRAP_TOKEN=${LOCAL_ADMIN_BOOTSTRAP_TOKEN:-}
+      - LLM_DEFAULT_PROVIDER=${LLM_DEFAULT_PROVIDER:-none}
+      - LLM_MODEL=${LLM_MODEL:-qwen2.5-coder:7b}
+      - LLM_ENDPOINT=${LLM_ENDPOINT:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_MONTHLY_BUDGET_USD=${LLM_MONTHLY_BUDGET_USD:-50.0}
+      - LLM_REDACT_SECRETS=${LLM_REDACT_SECRETS:-true}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000,http://localhost:3000,http://127.0.0.1:3000}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       # Persistent storage for SQLite database, reports, and scan workspaces
       - sentinel_data:/app/data
