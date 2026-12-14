@@ -33,5 +33,8 @@ data/
 reports/
 *.log
 
-# Node dependencies (if any)
+# Node dependencies & build caches (rebuilt cleanly inside Docker)
 node_modules/
+apps/web/node_modules/
+apps/web/.next/
+apps/web/out/

@@ -11,4 +11,4 @@ if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; then
   exec "$@"
 fi
 
-exec uvicorn nexus_api.main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers "${WORKERS:-2}" "$@"
+exec uvicorn nexus_api.main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers "${WORKERS:-1}" "$@"

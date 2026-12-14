@@ -67,11 +67,14 @@ export function AppShell({
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
 
-  // Scan Now / New Project modal
+  // Scan Now / Add Git Project modal
   const [scanOpen, setScanOpen] = useState(false);
-  const [scanPath, setScanPath] = useState(".");
+  const [scanPath, setScanPath] = useState("");
   const [scanType, setScanType] = useState("full");
   const [newProjName, setNewProjName] = useState("");
+  const [gitBranch, setGitBranch] = useState("main");
+  const [gitPat, setGitPat] = useState("");
+  const [projExposure, setProjExposure] = useState("internal");
   const [scanBusy, setScanBusy] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
 
@@ -135,18 +138,22 @@ export function AppShell({
     router.push("/login");
   };
 
-  const handleRunScan = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCreateOrScan = async (runScan: boolean) => {
     setScanBusy(true);
     setScanNotice(null);
     try {
+      const trimmedPath = scanPath.trim();
+      const isGitUrl = /^(https?:\/\/|ssh:\/\/|git@)/i.test(trimmedPath) || /\.git$/i.test(trimmedPath);
       let targetPid = activeProjectId;
       if (newProjName.trim()) {
         const created = await apiFetch<ProjectItem>("/projects", {
           method: "POST",
           body: JSON.stringify({
             name: newProjName.trim(),
-            git_url: scanPath.trim() || ".",
+            git_url: trimmedPath || ".",
+            git_branch: gitBranch.trim() || "main",
+            git_pat: gitPat.trim(),
+            exposure: projExposure,
             llm_policy: "local_only",
           }),
         });
@@ -154,6 +161,11 @@ export function AppShell({
         setProjects((prev) => [created, ...prev]);
         handleProjectSelect(created.id);
         setNewProjName("");
+        setGitPat("");
+        if (!runScan) {
+          setScanNotice(`Added project '${created.name}' (${created.git_branch || "main"}). Ready to scan.`);
+          return;
+        }
       }
       if (!targetPid) {
         throw new Error("Select an existing project or enter a new project name.");
@@ -164,7 +176,8 @@ export function AppShell({
           method: "POST",
           body: JSON.stringify({
             scan_type: scanType,
-            workspace_path: scanPath.trim() || undefined,
+            workspace_path: isGitUrl ? undefined : (trimmedPath || undefined),
+            ref: gitBranch.trim() || undefined,
             async_exec: false,
           }),
         }
@@ -176,6 +189,11 @@ export function AppShell({
     } finally {
       setScanBusy(false);
     }
+  };
+
+  const handleRunScan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await handleCreateOrScan(true);
   };
 
   const askCopilot = async () => {
@@ -281,6 +299,13 @@ export function AppShell({
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={() => { setScanNotice(null); setScanOpen(true); }}
+              className="hidden md:inline-flex items-center px-2.5 py-1 rounded-md border border-border bg-paper text-xs font-medium text-ink hover:bg-surface-subtle"
+            >
+              + Add Git / Project
+            </button>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -320,14 +345,14 @@ export function AppShell({
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">
           <div className="w-full max-w-md rounded-card border border-border bg-surface p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">Run Sentinel Nexus Scan</h2>
+              <h2 className="text-sm font-semibold">Add Git Project / Run Scan</h2>
               <button onClick={() => setScanOpen(false)} aria-label="Close scan dialog">
                 <X className="h-4 w-4 text-ink-muted" />
               </button>
             </div>
             <form onSubmit={handleRunScan} className="space-y-3 text-xs">
               <div>
-                <label className="block font-medium mb-1">New project name (optional, leaves current selected if blank)</label>
+                <label className="block font-medium mb-1">New project name (leave blank to scan selected project)</label>
                 <input
                   value={newProjName}
                   onChange={(e) => setNewProjName(e.target.value)}
@@ -336,13 +361,48 @@ export function AppShell({
                 />
               </div>
               <div>
-                <label className="block font-medium mb-1">Local workspace directory or Git URL</label>
+                <label className="block font-medium mb-1">Git Repository URL or container workspace path</label>
                 <input
                   value={scanPath}
                   onChange={(e) => setScanPath(e.target.value)}
+                  placeholder="https://github.com/org/repo.git or /app/workspaces/repo"
                   className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
                 />
               </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-medium mb-1">Git branch</label>
+                  <input
+                    value={gitBranch}
+                    onChange={(e) => setGitBranch(e.target.value)}
+                    placeholder="main"
+                    className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Exposure</label>
+                  <select
+                    value={projExposure}
+                    onChange={(e) => setProjExposure(e.target.value)}
+                    className="w-full rounded border border-border bg-paper px-2.5 py-1.5"
+                  >
+                    <option value="internal">Internal</option>
+                    <option value="internet">Internet-facing</option>
+                  </select>
+                </div>
+              </div>
+              {newProjName.trim() ? (
+                <div>
+                  <label className="block font-medium mb-1">Private Git PAT (optional, Vault-encrypted)</label>
+                  <input
+                    type="password"
+                    value={gitPat}
+                    onChange={(e) => setGitPat(e.target.value)}
+                    placeholder="ghp_... / glpat-... (only needed for private repos)"
+                    className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              ) : null}
               <div>
                 <label className="block font-medium mb-1">Scan profile</label>
                 <select
@@ -366,12 +426,22 @@ export function AppShell({
                 <button type="button" onClick={() => setScanOpen(false)} className="px-3 py-1.5 rounded border border-border">
                   Close
                 </button>
+                {newProjName.trim() ? (
+                  <button
+                    type="button"
+                    disabled={scanBusy}
+                    onClick={() => handleCreateOrScan(false)}
+                    className="px-3 py-1.5 rounded border border-border font-medium hover:bg-surface-subtle disabled:opacity-60"
+                  >
+                    Save project only
+                  </button>
+                ) : null}
                 <button
                   type="submit"
                   disabled={scanBusy}
                   className="px-3 py-1.5 rounded bg-primary text-primary-ink font-medium disabled:opacity-60"
                 >
-                  {scanBusy ? "Scanning..." : "Start scan"}
+                  {scanBusy ? "Scanning..." : newProjName.trim() ? "Add & scan" : "Start scan"}
                 </button>
               </div>
             </form>

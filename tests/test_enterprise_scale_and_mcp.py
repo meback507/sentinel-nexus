@@ -539,4 +539,33 @@ def test_oci_container_image_scanner_and_developer_scorecard_and_ui():
 
     web_root = Path(__file__).resolve().parents[1] / "apps" / "web" / "src"
     assert (web_root / "app" / "scorecard" / "page.tsx").is_file()
-    assert '"/scorecard"' in (web_root / "components" / "AppShell.tsx").read_text(encoding="utf-8")
+    appshell = (web_root / "components" / "AppShell.tsx").read_text(encoding="utf-8")
+    assert '"/scorecard"' in appshell
+    assert "+ Add Git / Project" in appshell
+
+
+def test_git_url_workspace_cloning_in_pipeline():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cloned = Path(tmpdir) / "cloned_repo"
+        cloned.mkdir()
+        (cloned / "vuln.py").write_text(
+            "import subprocess\ndef run(cmd):\n    return subprocess.run(cmd, shell=True)\n",
+            encoding="utf-8",
+        )
+        db = SentinelDB(db_path=os.path.join(tmpdir, "git_clone_pipe.db"))
+        proj = db.create_project("remote-svc", "Remote repo", "https://github.com/acme/remote.git", "develop", "", "sec_admin")
+        with patch("nexus_worker.pipeline.GitService.clone_repository", return_value=(True, str(cloned), "abc123")) as m_clone, \
+             patch("nexus_worker.pipeline.GitService.cleanup_workspace") as m_clean:
+            res = run_scan_pipeline(
+                project_id=proj["id"],
+                workspace_path="https://github.com/acme/remote.git",
+                scan_type="sast",
+                run_fixes=False,
+                store=db,
+            )
+        assert res.status == "completed"
+        assert res.total_findings >= 1
+        m_clone.assert_called_once()
+        assert m_clone.call_args[0][0] == "https://github.com/acme/remote.git"
+        assert m_clone.call_args[0][1] == "develop"
+        m_clean.assert_called_once_with(str(cloned))

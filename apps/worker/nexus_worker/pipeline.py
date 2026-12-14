@@ -235,11 +235,20 @@ def run_scan_pipeline(
     try:
         # ── S0: Ingest & Sandbox Hygiene ────────────────────────────────
         t0 = time.perf_counter()
-        if not target_dir:
+        if target_dir and target_dir.strip().startswith(("http://", "https://", "ssh://", "git@")):
+            git_url = target_dir.strip()
+            git_branch = (ref or (project or {}).get("git_branch") or "main").strip()
+            git_pat = VaultManager().unseal_secret((project or {}).get("git_pat") or "")
+            ok, clone_res, _rev = GitService.clone_repository(git_url, git_branch, git_pat)
+            if not ok:
+                raise ValueError(f"Git clone failed: {clone_res}")
+            cloned_tmp_dir = clone_res
+            target_dir = cloned_tmp_dir
+        elif not target_dir:
             if not project:
                 raise ValueError(f"Project {project_id} not found and no workspace_path supplied")
             git_url = (project.get("git_url") or "").strip()
-            git_branch = (project.get("git_branch") or "main").strip()
+            git_branch = (ref or project.get("git_branch") or "main").strip()
             vault = VaultManager()
             git_pat = vault.unseal_secret(project.get("git_pat") or "")
             if git_url and os.path.isdir(git_url):

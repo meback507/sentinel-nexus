@@ -3,42 +3,36 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin}"
     image: sentinel-appsec:latest
     container_name: sentinel-platform
     restart: unless-stopped
-    user: "root"
     ports:
       - "${SENTINEL_PORT:-8000}:8000"
     environment:
       - PYTHONUNBUFFERED=1
-      - APP_ENV=production
+      - APP_ENV=${APP_ENV:-development}
       - PORT=8000
       - SENTINEL_DB_PATH=/app/data/sentinel.db
-      - WORKERS=2
-      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin}
-      - JWT_SECRET=${JWT_SECRET:-sentinel_platform_jwt_secret_2026_production}
+      - WORKERS=${WORKERS:-1}
+      - JWT_SECRET=${JWT_SECRET:-}
+      - LOCAL_ADMIN_BOOTSTRAP_TOKEN=${LOCAL_ADMIN_BOOTSTRAP_TOKEN:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000,http://localhost:3000,http://127.0.0.1:3000}
     volumes:
-      # Live workspace bind mounts for instant hot reloading without rebuilds
-      - ./frontend:/app/frontend
-      - ./backend:/app/backend
-      - ./.sentinel:/app/.sentinel
-      - ./.git:/app/.git:ro
-      - ./docker-entrypoint.sh:/app/docker-entrypoint.sh
-      # Persistent storage for SQLite database and generated audit reports
+      # Persistent storage for SQLite database, reports, and scan workspaces
       - sentinel_data:/app/data
       - sentinel_reports:/app/reports
+      - sentinel_workspaces:/app/workspaces
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://127.0.0.1:8000/api/health || exit 1"]
       interval: 20s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 15s
 
 volumes:
   sentinel_data:
     driver: local
   sentinel_reports:
+    driver: local
+  sentinel_workspaces:
     driver: local
