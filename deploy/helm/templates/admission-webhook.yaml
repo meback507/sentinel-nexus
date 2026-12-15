@@ -1,0 +1,24 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: sentinel-nexus-admission
+  annotations:
+    description: "Validates Pod container images against Sentinel Nexus Policy-as-Code, OCI scans & ThreatGate seals"
+webhooks:
+  - name: admission.sentinel-nexus.local
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        name: {{ .Release.Name }}-api
+        namespace: {{ .Release.Namespace }}
+        path: "/api/v1/runtime/k8s/admission"
+        port: 8000
+    rules:
+      - apiGroups: ["", "apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "deployments"]
+        scope: "Namespaced"

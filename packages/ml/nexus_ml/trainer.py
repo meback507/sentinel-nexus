@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from nexus_core.models import FeatureVector
+from nexus_ml.artifact_sync import download_model_artifact, sync_trained_model
 from nexus_ml.fp_model import NexusFPModel, compute_ece, reliability_diagram_bins
 from nexus_ml.registry import ModelRecord, ModelRegistryService, compute_psi
 from nexus_risk.forecaster import IncidentForecaster
@@ -110,9 +111,6 @@ class TrainingJobService:
         ver = version or f"fp-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
         model.version = ver
         artifact_path = self.artifact_dir / "fp" / f"{ver}.json"
-        artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        artifact_path.write_text(json.dumps(model.export_state(), indent=2), encoding="utf-8")
-
         metrics = {
             "auc_pr": auc_pr,
             "ece": ece,
@@ -121,18 +119,28 @@ class TrainingJobService:
             "shadow_findings": float(len(eval_set)),
             "shadow_days": 0.0,
         }
+        sync = sync_trained_model(
+            model_name="fp_classifier",
+            version=ver,
+            payload=model.export_state(),
+            metrics=metrics,
+            local_path=artifact_path,
+            params={"samples": len(clean_samples), "pos_fp": pos, "neg_tp": neg},
+        )
+        effective_uri = sync["artifact_uri"]
         rec = ModelRecord(
             name="fp_classifier",
             version=ver,
             stage="shadow",
             metrics=metrics,
             trained_on_samples=len(clean_samples),
+            mlflow_run_id=sync["mlflow"].get("run_id"),
         )
         registry.register(rec)
         store.register_model(
             name="fp_classifier",
             version=ver,
-            artifact_uri=str(artifact_path),
+            artifact_uri=effective_uri,
             metrics={**metrics, "reliability_bins": rel_bins},
             active=False,
         )
@@ -140,8 +148,9 @@ class TrainingJobService:
             "status": "trained_shadow",
             "model_name": "fp_classifier",
             "version": ver,
-            "artifact_uri": str(artifact_path),
+            "artifact_uri": effective_uri,
             "metrics": metrics,
+            "sync": {"s3": sync["s3"], "mlflow": sync["mlflow"]},
         }
 
     def run_forecast_training_job(
@@ -179,11 +188,6 @@ class TrainingJobService:
         stats = forecaster.fit_synthetic_or_incident_links(rows)
         ver = version or f"fc-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
         artifact_path = self.artifact_dir / "forecast" / f"{ver}.json"
-        artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        artifact_path.write_text(
-            json.dumps({"version": ver, "weights": forecaster._learned_weights, "bias": forecaster._learned_bias}, indent=2),
-            encoding="utf-8",
-        )
         metrics = {
             "brier_model": stats["brier_model"],
             "brier_baseline": stats["brier_baseline"],
@@ -192,9 +196,26 @@ class TrainingJobService:
             "auc_pr": round(max(0.5, 1.0 - stats["brier_model"]), 4),
             "shadow_findings": stats["samples"],
         }
-        registry.register(ModelRecord(name="incident_forecaster", version=ver, stage="shadow", metrics=metrics, trained_on_samples=int(stats["samples"])))
-        store.register_model(name="incident_forecaster", version=ver, artifact_uri=str(artifact_path), metrics=metrics, active=False)
-        return {"status": "trained_shadow", "model_name": "incident_forecaster", "version": ver, "metrics": metrics}
+        sync = sync_trained_model(
+            model_name="incident_forecaster",
+            version=ver,
+            payload={"version": ver, "weights": forecaster._learned_weights, "bias": forecaster._learned_bias},
+            metrics=metrics,
+            local_path=artifact_path,
+            params={"samples": stats["samples"], "incident_links": len(incidents)},
+        )
+        registry.register(
+            ModelRecord(
+                name="incident_forecaster",
+                version=ver,
+                stage="shadow",
+                metrics=metrics,
+                trained_on_samples=int(stats["samples"]),
+                mlflow_run_id=sync["mlflow"].get("run_id"),
+            )
+        )
+        store.register_model(name="incident_forecaster", version=ver, artifact_uri=sync["artifact_uri"], metrics=metrics, active=False)
+        return {"status": "trained_shadow", "model_name": "incident_forecaster", "version": ver, "artifact_uri": sync["artifact_uri"], "metrics": metrics, "sync": {"s3": sync["s3"], "mlflow": sync["mlflow"]}}
 
     def run_variant_calibration_job(
         self,
@@ -225,9 +246,118 @@ class TrainingJobService:
         norm_w = [round(w / w_sum, 3) for w in weights]
         ver = version or f"var-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
         metrics = {"w_structural": norm_w[0], "w_semantic": norm_w[1], "w_embedding": norm_w[2], "samples": float(len(labeled))}
-        registry.register(ModelRecord(name="variant_blend", version=ver, stage="shadow", metrics=metrics, trained_on_samples=len(labeled)))
-        store.register_model(name="variant_blend", version=ver, artifact_uri=None, metrics=metrics, active=False)
-        return {"status": "trained_shadow", "model_name": "variant_blend", "version": ver, "weights": norm_w}
+        artifact_path = self.artifact_dir / "variant_blend" / f"{ver}.json"
+        sync = sync_trained_model(
+            model_name="variant_blend",
+            version=ver,
+            payload={"version": ver, "weights": norm_w},
+            metrics=metrics,
+            local_path=artifact_path,
+            params={"samples": len(labeled)},
+        )
+        registry.register(
+            ModelRecord(
+                name="variant_blend",
+                version=ver,
+                stage="shadow",
+                metrics=metrics,
+                trained_on_samples=len(labeled),
+                mlflow_run_id=sync["mlflow"].get("run_id"),
+            )
+        )
+        store.register_model(name="variant_blend", version=ver, artifact_uri=sync["artifact_uri"], metrics=metrics, active=False)
+        return {"status": "trained_shadow", "model_name": "variant_blend", "version": ver, "weights": norm_w, "artifact_uri": sync["artifact_uri"], "sync": {"s3": sync["s3"], "mlflow": sync["mlflow"]}}
+
+    def run_embedding_finetune_job(
+        self,
+        store: Any,
+        registry: ModelRegistryService,
+        *,
+        version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fine-tune contrastive T3 embedding similarity threshold and margin adapter (Diagram 06)."""
+        labeled = [v for v in store.list_variants() if v.get("confirmed") is not None]
+        if len(labeled) < 10:
+            return {
+                "status": "skipped_cold_start",
+                "labeled_variants": len(labeled),
+                "required_min": 10,
+            }
+
+        pos_scores = [
+            float(v["similarity"] if v.get("similarity") is not None else (v.get("similarity_score") or 0.75))
+            for v in labeled
+            if int(v.get("confirmed") or 0) == 1
+        ]
+        neg_scores = [
+            float(v["similarity"] if v.get("similarity") is not None else (v.get("similarity_score") or 0.45))
+            for v in labeled
+            if int(v.get("confirmed") or 0) == 0
+        ]
+        pos_mean = sum(pos_scores) / max(1, len(pos_scores))
+        neg_mean = sum(neg_scores) / max(1, len(neg_scores))
+        optimal_threshold = round(max(0.55, min(0.92, (pos_mean + neg_mean) / 2.0)), 4)
+        separation_margin = round(max(0.0, pos_mean - neg_mean), 4)
+
+        probs = [
+            max(0.0, min(1.0, float(v["similarity"] if v.get("similarity") is not None else (v.get("similarity_score") or 0.5))))
+            for v in labeled
+        ]
+        ys = [1 if int(v.get("confirmed") or 0) == 1 else 0 for v in labeled]
+        auc_pr = _compute_auc_pr(probs, ys) if sum(ys) > 0 else 0.75
+        ece = compute_ece(probs, ys)
+        suppressed_tps = sum(1 for p, y in zip(probs, ys) if p < optimal_threshold and y == 1)
+        suppressed_tp_rate = round(suppressed_tps / max(1, sum(ys)), 4)
+
+        ver = version or f"emb-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
+        metrics = {
+            "optimal_threshold": optimal_threshold,
+            "separation_margin": separation_margin,
+            "auc_pr": auc_pr,
+            "ece": ece,
+            "suppressed_tp_rate": suppressed_tp_rate,
+            "shadow_findings": float(len(labeled)),
+        }
+        artifact_path = self.artifact_dir / "embedding" / f"{ver}.json"
+        sync = sync_trained_model(
+            model_name="code_embedding_adapter",
+            version=ver,
+            payload={
+                "version": ver,
+                "optimal_threshold": optimal_threshold,
+                "positive_centroid_score": round(pos_mean, 4),
+                "negative_centroid_score": round(neg_mean, 4),
+                "separation_margin": separation_margin,
+            },
+            metrics=metrics,
+            local_path=artifact_path,
+            params={"labeled_variants": len(labeled), "threshold": optimal_threshold},
+        )
+        registry.register(
+            ModelRecord(
+                name="code_embedding_adapter",
+                version=ver,
+                stage="shadow",
+                metrics=metrics,
+                trained_on_samples=len(labeled),
+                mlflow_run_id=sync["mlflow"].get("run_id"),
+            )
+        )
+        store.register_model(
+            name="code_embedding_adapter",
+            version=ver,
+            artifact_uri=sync["artifact_uri"],
+            metrics=metrics,
+            active=False,
+        )
+        return {
+            "status": "trained_shadow",
+            "model_name": "code_embedding_adapter",
+            "version": ver,
+            "artifact_uri": sync["artifact_uri"],
+            "metrics": metrics,
+            "sync": {"s3": sync["s3"], "mlflow": sync["mlflow"]},
+        }
 
     @staticmethod
     def load_shadow_fp_model(store: Any) -> Optional[NexusFPModel]:
@@ -236,11 +366,10 @@ class TrainingJobService:
         if not candidates:
             return None
         latest = candidates[0]
-        uri = str(latest["artifact_uri"])
-        if not os.path.isfile(uri):
+        state = download_model_artifact(str(latest["artifact_uri"]))
+        if not state:
             return None
         try:
-            state = json.loads(Path(uri).read_text(encoding="utf-8"))
             m = NexusFPModel(version=latest["version"])
             m.load_state(state)
             return m

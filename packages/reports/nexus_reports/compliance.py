@@ -169,3 +169,90 @@ class ComplianceFrameworkEngine:
             f"<table border='1' cellspacing='0' cellpadding='6'><thead><tr><th>Framework</th><th>Control</th><th>Title</th><th>Status</th><th>Violations</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></body></html>"
         )
+
+
+class SLADigestReporter:
+    """Computes scheduled SLA compliance, MTTR, and KEV exposure digests."""
+
+    @staticmethod
+    def generate_digest(store: Any, *, project_id: Optional[str] = None) -> Dict[str, Any]:
+        findings = store.list_findings(project_id=project_id) if store else []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        open_items: List[Dict[str, Any]] = []
+        overdue_items: List[Dict[str, Any]] = []
+        resolved_mttr_hours: List[float] = []
+        by_severity: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+        kev_open = 0
+
+        for f in findings:
+            st = str(f.get("status") or "open").lower()
+            sev = str(f.get("severity") or "MEDIUM").upper()
+            first_raw = str(f.get("first_seen") or "")
+            first_dt: Optional[datetime.datetime] = None
+            if first_raw:
+                try:
+                    first_dt = datetime.datetime.fromisoformat(first_raw.replace("Z", "+00:00"))
+                    if first_dt.tzinfo is None:
+                        first_dt = first_dt.replace(tzinfo=datetime.timezone.utc)
+                except Exception:
+                    first_dt = None
+
+            if st in {"resolved", "fixed", "mitigated"}:
+                last_raw = str(f.get("last_seen") or "")
+                if first_dt and last_raw:
+                    try:
+                        end_dt = datetime.datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
+                        if end_dt.tzinfo is None:
+                            end_dt = end_dt.replace(tzinfo=datetime.timezone.utc)
+                        hrs = max(0.25, (end_dt - first_dt).total_seconds() / 3600.0)
+                        resolved_mttr_hours.append(hrs)
+                    except Exception:
+                        pass
+                continue
+
+            if st in {"false_positive", "accepted_risk", "accepted"}:
+                continue
+
+            open_items.append(f)
+            by_severity[sev] = by_severity.get(sev, 0) + 1
+            if f.get("cisa_kev"):
+                kev_open += 1
+            sla_days = int(f.get("sla_days") or 30)
+            age_days = ((now - first_dt).total_seconds() / 86400.0) if first_dt else 0.0
+            if age_days > sla_days:
+                overdue_items.append(
+                    {
+                        "id": f.get("id"),
+                        "title": f.get("title"),
+                        "severity": sev,
+                        "age_days": round(age_days, 1),
+                        "sla_days": sla_days,
+                        "cisa_kev": bool(f.get("cisa_kev")),
+                    }
+                )
+
+        total_open = len(open_items)
+        within_sla = max(0, total_open - len(overdue_items))
+        sla_pct = round((within_sla / total_open) * 100.0, 1) if total_open > 0 else 100.0
+        avg_mttr = round(sum(resolved_mttr_hours) / len(resolved_mttr_hours), 1) if resolved_mttr_hours else 0.0
+
+        markdown_summary = (
+            f"### Sentinel Nexus SLA & MTTR Security Digest ({now.strftime('%Y-%m-%d')})\n"
+            f"- **SLA Compliance:** {sla_pct}% ({within_sla}/{total_open} open within SLA)\n"
+            f"- **Overdue Findings:** {len(overdue_items)} | **Open CISA KEV:** {kev_open}\n"
+            f"- **Mean Time to Remediate (MTTR):** {avg_mttr}h\n"
+            f"- **Open by Severity:** Critical={by_severity.get('CRITICAL', 0)}, High={by_severity.get('HIGH', 0)}, Medium={by_severity.get('MEDIUM', 0)}, Low={by_severity.get('LOW', 0)}"
+        )
+        return {
+            "generated_at": now.isoformat(),
+            "project_id": project_id,
+            "total_findings": len(findings),
+            "total_open": total_open,
+            "overdue_sla_count": len(overdue_items),
+            "kev_exposure_count": kev_open,
+            "sla_compliance_pct": sla_pct,
+            "avg_mttr_hours": avg_mttr,
+            "by_severity": by_severity,
+            "overdue_items": overdue_items[:20],
+            "markdown_summary": markdown_summary,
+        }

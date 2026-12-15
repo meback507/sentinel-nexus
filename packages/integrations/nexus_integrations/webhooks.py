@@ -88,10 +88,12 @@ class WebhookNotifier:
                 "type": "slack",
                 "url": "",
                 "enabled": False,
-                "events": ["critical_finding", "scan_completed"],
+                "events": ["critical_finding", "scan_completed", "sla_digest", "sla_breach"],
             }
         ],
         "hmac_secret": "",
+        "auto_scan_on_webhook": True,
+        "auto_register_projects": True,
     }
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):

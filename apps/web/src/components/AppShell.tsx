@@ -25,10 +25,11 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { apiFetch, getAuthToken, ProjectItem, setAuthToken } from "@/lib/api";
+import { apiFetch, getApiOrigin, getAuthToken, ProjectItem, setAuthToken } from "@/lib/api";
 
 const NAV_ITEMS = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
+  { href: "/projects", label: "Projects", icon: GitBranch },
   { href: "/findings", label: "Findings", icon: ShieldAlert },
   { href: "/review-queue", label: "Review queue", icon: ListChecks, badgeKey: "review" },
   { href: "/variants", label: "Variant map", icon: GitBranch },
@@ -77,6 +78,7 @@ export function AppShell({
   const [projExposure, setProjExposure] = useState("internal");
   const [scanBusy, setScanBusy] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  const [scanStages, setScanStages] = useState<string[]>([]);
 
   // Slide-out Security Copilot drawer
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -170,7 +172,7 @@ export function AppShell({
       if (!targetPid) {
         throw new Error("Select an existing project or enter a new project name.");
       }
-      const res = await apiFetch<{ scan_id: string; status: string; total_findings: number }>(
+      const res = await apiFetch<{ scan_id: string; status: string; total_findings?: number }>(
         `/projects/${targetPid}/scans`,
         {
           method: "POST",
@@ -178,16 +180,46 @@ export function AppShell({
             scan_type: scanType,
             workspace_path: isGitUrl ? undefined : (trimmedPath || undefined),
             ref: gitBranch.trim() || undefined,
-            async_exec: false,
+            async_exec: true,
           }),
         }
       );
-      setScanNotice(`Scan ${res.scan_id.slice(0, 8)} ${res.status}: ${res.total_findings} findings.`);
-      onScanComplete?.();
+      setScanStages([`Queued ${res.scan_id.slice(0, 8)}...`]);
+      const tok = getAuthToken() || "";
+      const apiOrigin = getApiOrigin() || window.location.origin;
+      const wsUrl = apiOrigin.replace(/^http/i, "ws") + `/api/v1/scans/ws/${res.scan_id}?token=${encodeURIComponent(tok)}`;
+      try {
+        const ws = new WebSocket(wsUrl);
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            const stageTxt = msg.payload?.stage ? `${msg.event_type}: ${msg.payload.stage}` : msg.event_type;
+            setScanStages((prev) => [...prev, stageTxt]);
+            if (msg.event_type === "scan.completed" || msg.event_type === "scan.failed") {
+              setScanNotice(`Scan ${res.scan_id.slice(0, 8)} ${msg.event_type.replace("scan.", "")}: ${msg.payload?.total_findings ?? 0} findings.`);
+              setScanBusy(false);
+              ws.close();
+              onScanComplete?.();
+            }
+          } catch {
+            // ignore non-JSON frame
+          }
+        };
+        ws.onerror = () => {
+          setScanNotice(`Scan ${res.scan_id.slice(0, 8)} queued (check Overview for results).`);
+          setScanBusy(false);
+          onScanComplete?.();
+        };
+        return;
+      } catch {
+        setScanNotice(`Scan ${res.scan_id.slice(0, 8)} ${res.status}: ${res.total_findings ?? 0} findings.`);
+        onScanComplete?.();
+      }
     } catch (err) {
       setScanNotice(err instanceof Error ? err.message : "Scan failed");
-    } finally {
       setScanBusy(false);
+    } finally {
+      if (!runScan) setScanBusy(false);
     }
   };
 
@@ -197,18 +229,46 @@ export function AppShell({
   };
 
   const askCopilot = async () => {
-    setCopilotReply("Analyzing findings context...");
+    setCopilotReply("Streaming remediation context...");
     try {
-      const res = await apiFetch<{ reply?: string; answer?: string; summary?: string; provider?: string; model?: string }>(
-        "/copilot/chat",
-        {
+      const tok = getAuthToken();
+      const hdrs: Record<string, string> = { "Content-Type": "application/json" };
+      if (tok) hdrs.Authorization = `Bearer ${tok}`;
+      const resp = await fetch(`${getApiOrigin()}/api/v1/copilot/chat/stream`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ query: copilotQuery, project_id: activeProjectId || undefined }),
+      });
+      if (!resp.ok || !resp.body) {
+        const res = await apiFetch<{ reply?: string; provider?: string; model?: string }>("/copilot/chat", {
           method: "POST",
           body: JSON.stringify({ query: copilotQuery, project_id: activeProjectId || undefined }),
+        });
+        setCopilotReply((res.provider ? `[${res.provider} · ${res.model}]\n\n` : "") + (res.reply || ""));
+        return;
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let acc = "";
+      let meta = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const lines = decoder.decode(value, { stream: true }).split("\n");
+        for (const ln of lines) {
+          if (!ln.startsWith("data:")) continue;
+          try {
+            const ev = JSON.parse(ln.slice(5).trim());
+            if (ev.provider && ev.model && !meta) meta = `[${ev.provider} · ${ev.model}]\n\n`;
+            if (ev.delta) {
+              acc += ev.delta;
+              setCopilotReply(meta + acc);
+            }
+          } catch {
+            // ignore partial JSON frames
+          }
         }
-      );
-      const body = res.reply || res.answer || res.summary || JSON.stringify(res, null, 2);
-      const header = res.provider && res.model ? `[${res.provider} · ${res.model}]\n\n` : "";
-      setCopilotReply(header + body);
+      }
     } catch (err) {
       setCopilotReply(err instanceof Error ? err.message : "Copilot query failed");
     }
@@ -422,6 +482,13 @@ export function AppShell({
                   <option value="iac">IaC & Containers</option>
                 </select>
               </div>
+              {scanStages.length > 0 ? (
+                <ul className="rounded border border-border bg-paper px-3 py-2 text-[11px] font-mono text-ink-muted max-h-28 overflow-y-auto space-y-0.5">
+                  {scanStages.map((st, idx) => (
+                    <li key={idx}>• {st}</li>
+                  ))}
+                </ul>
+              ) : null}
               {scanNotice ? (
                 <div role="status" aria-live="polite" className="rounded border border-primary/40 bg-primary/10 px-3 py-2 text-primary">
                   {scanNotice}

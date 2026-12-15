@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import subprocess
 from typing import Any, Dict, Iterable, List, Optional
 
 from nexus_core.models import RawFinding, ScanContext
@@ -153,6 +154,55 @@ class SecretScanner:
                     continue
         return findings
 
+    @classmethod
+    def scan_git_history(
+        cls,
+        target_dir: str,
+        *,
+        max_commits: int = 25,
+        patterns: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Scan historical Git commits (`git log -p`) for previously committed/deleted secrets."""
+        if not target_dir or not os.path.isdir(os.path.join(target_dir, ".git")):
+            return []
+        try:
+            proc = subprocess.run(
+                ["git", "-C", target_dir, "log", f"-n{max(1, max_commits)}", "-p", "--no-color"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                return []
+        except Exception:
+            return []
+
+        hist_findings: List[Dict[str, Any]] = []
+        seen_masked: set[tuple[str, str]] = set()
+        cur_sha = "HISTORY"
+        cur_file = "unknown"
+        for raw_ln in proc.stdout.splitlines():
+            if raw_ln.startswith("commit "):
+                cur_sha = raw_ln.split(" ", 1)[1].strip()[:10]
+            elif raw_ln.startswith("+++ b/"):
+                cur_file = raw_ln[6:].strip()
+            elif raw_ln.startswith("+") and not raw_ln.startswith("+++"):
+                added_line = raw_ln[1:]
+                for hit in cls.scan_text(added_line, file_path=cur_file, patterns=patterns):
+                    sig = (cur_file, str(hit.get("masked_value") or ""))
+                    if sig in seen_masked:
+                        continue
+                    seen_masked.add(sig)
+                    hit["rule_id"] = f"{hit['rule_id']}-HISTORY"
+                    hit["title"] = f"{hit['title']} (Git Commit History)"
+                    hit["description"] = (
+                        f"Credential committed in git revision `{cur_sha}` inside `{cur_file}`. "
+                        "Deleting in a later commit does not remove exposure — rotate/revoke immediately."
+                    )
+                    hit["history_commit"] = cur_sha
+                    hist_findings.append(hit)
+        return hist_findings
+
 
 def calculate_shannon_entropy(val: str) -> float:
     return SecretScanner.calculate_shannon_entropy(val)
@@ -168,5 +218,11 @@ class SecretDetector:
 
     def detect(self, ctx: ScanContext) -> Iterable[RawFinding]:
         from nexus_detectors.registry import dict_to_raw_finding
-        for item in SecretScanner().scan_directory(ctx.workspace_path):
+        scanner = SecretScanner()
+        head_items = scanner.scan_directory(ctx.workspace_path)
+        seen_masked = {(i.get("file_path"), i.get("masked_value")) for i in head_items}
+        for item in head_items:
             yield dict_to_raw_finding(item, engine=self.id, origin="secret")
+        for h_item in scanner.scan_git_history(ctx.workspace_path):
+            if (h_item.get("file_path"), h_item.get("masked_value")) not in seen_masked:
+                yield dict_to_raw_finding(h_item, engine=self.id, origin="secret")

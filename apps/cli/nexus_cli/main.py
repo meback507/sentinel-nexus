@@ -54,12 +54,32 @@ app.add_typer(admin_app, name="admin")
 console = Console()
 
 
+def _changed_files_from_git(target: str, base_ref: str) -> Optional[list[str]]:
+    """Collect changed file paths relative to `target` from Git diff against `base_ref`."""
+    for diff_expr in (f"{base_ref}...HEAD", base_ref):
+        try:
+            proc = subprocess.run(
+                ["git", "-C", target, "diff", "--name-only", diff_expr],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                files = [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
+                return files
+        except Exception:
+            continue
+    return None
+
+
 @app.command("scan")
 def scan_cmd(
     path: str = typer.Argument(".", help="Local repository or directory to scan"),
     scan_type: str = typer.Option("full", "--type", "-t", help="Scan scope: full|sast|sca|secrets|iac|api|llm"),
     fmt: str = typer.Option("table", "--format", "-f", help="Output format: table|json|sarif|markdown"),
     fail_on_gate: bool = typer.Option(False, "--fail-on-gate", help="Exit 1 if CI Quality Gate fails"),
+    diff_ref: Optional[str] = typer.Option(None, "--diff", "-d", help="Git base ref (e.g. origin/main) for diff-only baseline gating"),
+    fail_on: Optional[str] = typer.Option(None, "--fail-on", help="Fail if findings match threshold: ACT_NOW|CRITICAL|HIGH|MEDIUM"),
     project_id: str = typer.Option("local-cli", "--project", "-p", help="Project identifier"),
     llm_policy: str = typer.Option("none", "--llm-policy", help="none|local_only|external_ok"),
 ) -> None:
@@ -95,6 +115,13 @@ def scan_cmd(
         "llm": {"llm.guard"},
     }
     findings = default_registry().run_all(ctx, enabled_ids=enabled_map.get(scan_type.lower()))
+    changed_files: Optional[list[str]] = None
+    if diff_ref:
+        changed_files = _changed_files_from_git(target, diff_ref)
+        if changed_files is not None:
+            changed_set = set(changed_files)
+            findings = [f for f in findings if str(f.file_path).replace("\\", "/") in changed_set]
+
     scorer = NexusRiskScorer()
     rctx = RiskContext(exposure=Exposure.INTERNAL)
 
@@ -115,10 +142,40 @@ def scan_cmd(
         )
         legacy_items.append(d)
 
-    gate = QualityGate.evaluate(legacy_items, policy_studio.get_policy(project_id))
+    # Load .sentinel-policy.yaml from repo root if present
+    sentinel_policy_file = Path(target) / ".sentinel-policy.yaml"
+    if sentinel_policy_file.is_file():
+        try:
+            policy_studio.set_policy(sentinel_policy_file.read_text(encoding="utf-8"), project_id=project_id)
+        except Exception:
+            pass
+    gate = policy_studio.evaluate_with_waivers(legacy_items, project_id=project_id, store=db, repo_path=target)
+
+    threshold_failed = False
+    if fail_on:
+        want = fail_on.strip().upper()
+        if want == "ACT_NOW":
+            threshold_failed = any(str(x.get("quadrant") or "").upper() in {"ACT_NOW", "Q1"} for x in legacy_items)
+        else:
+            rank = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+            min_r = rank.get(want, 3)
+            threshold_failed = any(rank.get(str(x.get("severity") or "MEDIUM").upper(), 0) >= min_r for x in legacy_items)
 
     if fmt.lower() == "json":
-        typer.echo(json.dumps({"findings": legacy_items, "gate": gate}, indent=2, default=str))
+        typer.echo(
+            json.dumps(
+                {
+                    "findings": legacy_items,
+                    "gate": gate,
+                    "diff_ref": diff_ref,
+                    "changed_files": changed_files,
+                    "fail_on": fail_on,
+                    "threshold_failed": threshold_failed,
+                },
+                indent=2,
+                default=str,
+            )
+        )
     elif fmt.lower() == "sarif":
         typer.echo(ReportGenerator.generate_sarif({"name": project_id}, {"id": "cli-scan"}, legacy_items))
     elif fmt.lower() == "vex":
@@ -149,7 +206,7 @@ def scan_cmd(
             )
         )
 
-    if fail_on_gate and not gate["passed"]:
+    if (fail_on_gate and not gate["passed"]) or threshold_failed:
         raise typer.Exit(code=1)
 
 

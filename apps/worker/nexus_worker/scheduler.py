@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 import threading
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from nexus_db.sqlite_store import db
 from nexus_worker.tasks import execute_scan_task, sync_threat_intel_task
@@ -19,9 +20,61 @@ class ScanScheduler:
 
     def __init__(self) -> None:
         self.schedules: Dict[str, Dict[str, Any]] = {}
+        self.retrain_config: Dict[str, Any] = {
+            "enabled": os.getenv("AUTO_RETRAIN_ENABLED", "false").lower() == "true",
+            "interval_hours": int(os.getenv("AUTO_RETRAIN_INTERVAL_HOURS", "24") or 24),
+            "last_run": None,
+            "next_run": None,
+            "last_summary": None,
+        }
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self.running = False
+
+    def set_retrain_schedule(self, *, enabled: bool, interval_hours: int = 24) -> Dict[str, Any]:
+        now = dt.datetime.now(dt.timezone.utc)
+        hours = max(1, min(720, int(interval_hours)))
+        self.retrain_config["enabled"] = bool(enabled)
+        self.retrain_config["interval_hours"] = hours
+        self.retrain_config["next_run"] = (now + dt.timedelta(hours=hours)).isoformat() if enabled else None
+        return dict(self.retrain_config)
+
+    def get_retrain_schedule(self) -> Dict[str, Any]:
+        return dict(self.retrain_config)
+
+    def run_retrain_cycle(self, store: Any = None, registry: Any = None) -> Dict[str, Any]:
+        """Run all Diagram 06 training jobs (FP, forecast, variant blend, embedding fine-tune)."""
+        from nexus_ml.registry import ModelRegistryService
+        from nexus_ml.trainer import TrainingJobService
+
+        active_db = store or db
+        reg = registry or ModelRegistryService()
+        trainer = TrainingJobService()
+        summary = {
+            "executed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "fp_job": trainer.run_fp_training_job(active_db, reg),
+            "forecast_job": trainer.run_forecast_training_job(active_db, reg),
+            "variant_job": trainer.run_variant_calibration_job(active_db, reg),
+            "embedding_job": trainer.run_embedding_finetune_job(active_db, reg),
+        }
+        now = dt.datetime.now(dt.timezone.utc)
+        self.retrain_config["last_run"] = now.isoformat()
+        if self.retrain_config.get("enabled"):
+            self.retrain_config["next_run"] = (
+                now + dt.timedelta(hours=int(self.retrain_config.get("interval_hours") or 24))
+            ).isoformat()
+        self.retrain_config["last_summary"] = summary
+        active_db.append_audit_log(
+            event_type="ml.retrain_cycle_completed",
+            user="system-scheduler",
+            details={
+                "fp_status": summary["fp_job"].get("status"),
+                "forecast_status": summary["forecast_job"].get("status"),
+                "variant_status": summary["variant_job"].get("status"),
+                "embedding_status": summary["embedding_job"].get("status"),
+            },
+        )
+        return summary
 
     def start(self) -> None:
         if self.running:
@@ -65,7 +118,7 @@ class ScanScheduler:
         return list(self.schedules.values())
 
     def tick_once(self) -> int:
-        """Evaluate due schedules once and dispatch scan + threat-intel sync tasks."""
+        """Evaluate due schedules once and dispatch scan + threat-intel + retrain tasks."""
         now = dt.datetime.now(dt.timezone.utc)
         dispatched = 0
         for pid, sched in list(self.schedules.items()):
@@ -87,7 +140,35 @@ class ScanScheduler:
                 hours = {"hourly": 1, "daily": 24, "weekly": 168}.get(sched.get("cron_type", "daily").lower(), 24)
                 sched["next_run"] = (now + dt.timedelta(hours=hours)).isoformat()
                 dispatched += 1
+
+        if self.retrain_config.get("enabled") and self.retrain_config.get("next_run"):
+            try:
+                r_next = dt.datetime.fromisoformat(str(self.retrain_config["next_run"]))
+                if r_next.tzinfo is None:
+                    r_next = r_next.replace(tzinfo=dt.timezone.utc)
+                if now >= r_next:
+                    self.run_retrain_cycle()
+                    dispatched += 1
+            except Exception:
+                pass
         return dispatched
+
+    @staticmethod
+    def dispatch_sla_digest(store: Any = None, project_id: Optional[str] = None) -> Dict[str, Any]:
+        """Compute SLA compliance & MTTR digest and send ChatOps/webhook alert."""
+        from nexus_reports.compliance import SLADigestReporter
+        from nexus_integrations.webhooks import WebhookNotifier
+
+        active_db = store or db
+        digest = SLADigestReporter.generate_digest(active_db, project_id=project_id)
+        deliveries = WebhookNotifier().send_alert("sla_digest", digest)
+        active_db.append_audit_log(
+            event_type="sla.digest_dispatched",
+            user="system-scheduler",
+            project_id=project_id,
+            details={"sla_compliance_pct": digest["sla_compliance_pct"], "overdue_count": digest["overdue_sla_count"]},
+        )
+        return {"digest": digest, "webhook_deliveries": deliveries}
 
     @staticmethod
     def evaluate_sla_escalations(store: Any = None) -> List[Dict[str, Any]]:

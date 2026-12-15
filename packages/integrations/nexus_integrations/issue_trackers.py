@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import requests
+
 
 class IssueTrackerManager:
     """Manages Jira Cloud/Server and Linear issue pipelines with direct author assignment."""
@@ -33,7 +35,7 @@ class IssueTrackerManager:
             },
             "linear": {
                 "enabled": True,
-                "api_key": "",
+                "api_key": os.getenv("LINEAR_API_KEY", ""),
                 "team_id": os.getenv("LINEAR_TEAM_ID", "ENG"),
                 "default_priority": "High",
             },
@@ -148,10 +150,40 @@ class IssueTrackerManager:
 
         team = project_key or self.config.get("linear", {}).get("team_id", "ENG")
         ticket_id = f"{team}-{suffix}"
+        linear_url = f"https://linear.app/team/{team}/issue/{ticket_id}"
+        linear_key = str(self.config.get("linear", {}).get("api_key") or os.getenv("LINEAR_API_KEY") or "").strip()
+        is_live = False
+        if linear_key:
+            try:
+                gql = {
+                    "query": "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { identifier url } } }",
+                    "variables": {
+                        "input": {
+                            "teamId": team,
+                            "title": f"[AppSec {severity}] {title}",
+                            "description": f"Sentinel Nexus Automated Triage at {file_path}:{line}\nAssigned Developer: {assigned_to} <{assigned_email}>",
+                            "priority": 1 if severity == "CRITICAL" else (2 if severity == "HIGH" else 3),
+                        }
+                    },
+                }
+                resp = requests.post(
+                    "https://api.linear.app/graphql",
+                    headers={"Authorization": linear_key, "Content-Type": "application/json"},
+                    json=gql,
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    created = ((resp.json().get("data") or {}).get("issueCreate") or {})
+                    if created.get("success") and created.get("issue"):
+                        ticket_id = created["issue"].get("identifier") or ticket_id
+                        linear_url = created["issue"].get("url") or linear_url
+                        is_live = True
+            except Exception:
+                pass
         return {
             "ticket_id": ticket_id,
             "provider": "linear",
-            "ticket_url": f"https://linear.app/team/{team}/issue/{ticket_id}",
+            "ticket_url": linear_url,
             "project_key": team,
             "status": "Todo",
             "priority": severity,
@@ -159,7 +191,7 @@ class IssueTrackerManager:
             "assigned_email": assigned_email,
             "assignee": assigned_to,
             "created_at": now_iso,
-            "simulated": not bool(self.config.get("linear", {}).get("api_key")),
+            "simulated": not is_live,
             "summary": f"[AppSec {severity}] {title} ({assigned_to})",
             "description": (
                 f"Sentinel Nexus Automated Triage at {file_path}:{line}\n"

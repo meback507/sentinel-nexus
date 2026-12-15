@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -263,8 +263,56 @@ def update_webhooks(
     return {"saved": True, "config": cfg}
 
 
-def _evaluate_webhook_pr_gate(body: bytes, store: SentinelDB) -> Dict[str, Any]:
-    """Evaluate CI Quality Gate & ThreatGate seals for inbound Git host events (Diagram 04 P9->G)."""
+def _record_webhook_delivery(store: SentinelDB, *, provider: str, delivery_id: str, status_str: str, summary: Dict[str, Any]) -> None:
+    import datetime as _dt
+
+    existing = store.get_integration("webhook_deliveries")
+    items = list(existing.get("items") or []) if isinstance(existing, dict) else []
+    items.insert(
+        0,
+        {
+            "provider": provider,
+            "delivery_id": delivery_id or "none",
+            "status": status_str,
+            "gate_status": summary.get("gate_status"),
+            "project_id": summary.get("project_id"),
+            "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        },
+    )
+    store.set_integration("webhook_deliveries", {"items": items[:50]})
+
+
+@router.get("/integrations/webhooks/deliveries")
+def list_webhook_deliveries(
+    actor: ActorContext = Depends(require_action("integrations:read")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    saved = store.get_integration("webhook_deliveries")
+    items = list(saved.get("items") or []) if isinstance(saved, dict) else []
+    return {"count": len(items), "items": items}
+
+
+def _extract_changed_files(payload: Dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    for commit in payload.get("commits") or []:
+        if not isinstance(commit, dict):
+            continue
+        for key in ("added", "modified"):
+            for fp in commit.get(key) or []:
+                s = str(fp).strip().replace("\\", "/")
+                if s and s not in changed:
+                    changed.append(s)
+    return changed
+
+
+def _handle_git_webhook_event(
+    body: bytes,
+    store: SentinelDB,
+    *,
+    provider: str,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> Dict[str, Any]:
+    """Auto-discover repository, evaluate PR Gate & ThreatGate seals, and queue incremental scan."""
     try:
         data = json.loads(body.decode("utf-8") or "{}")
     except Exception:
@@ -272,11 +320,51 @@ def _evaluate_webhook_pr_gate(body: bytes, store: SentinelDB) -> Dict[str, Any]:
     if not isinstance(data, dict):
         return {}
 
+    wh_cfg = store.get_integration("webhooks") or WebhookNotifier.DEFAULT_CONFIG
+    auto_register = bool(wh_cfg.get("auto_register_projects", True))
+    auto_scan = bool(wh_cfg.get("auto_scan_on_webhook", True))
+
     pid = data.get("project_id")
-    repo_name = (data.get("repository") or {}).get("name") if isinstance(data.get("repository"), dict) else None
+    repo_block = data.get("repository") if isinstance(data.get("repository"), dict) else {}
+    gl_block = data.get("project") if isinstance(data.get("project"), dict) else {}
+    repo_name = repo_block.get("name") or gl_block.get("name")
+    repo_url = (
+        repo_block.get("clone_url")
+        or repo_block.get("html_url")
+        or gl_block.get("git_http_url")
+        or gl_block.get("http_url")
+        or ""
+    )
+    ref_raw = str(data.get("ref") or "")
+    branch = (
+        ref_raw.split("/")[-1]
+        if ref_raw
+        else str(repo_block.get("default_branch") or gl_block.get("default_branch") or "main")
+    )
+
     project = store.get_project_by_id(str(pid)) if pid else None
     if not project and repo_name:
-        project = next((p for p in store.list_projects() if p.get("name") == repo_name), None)
+        project = next(
+            (
+                p
+                for p in store.list_projects()
+                if p.get("name") == repo_name or (repo_url and p.get("git_url") == repo_url)
+            ),
+            None,
+        )
+
+    auto_registered = False
+    if not project and auto_register and repo_name:
+        project = store.create_project(
+            name=str(repo_name),
+            description=f"Auto-registered via {provider} webhook",
+            git_url=str(repo_url or ""),
+            git_branch=branch,
+            git_pat="",
+            created_by=f"{provider}-webhook",
+        )
+        auto_registered = True
+
     if not project:
         return {}
 
@@ -284,16 +372,58 @@ def _evaluate_webhook_pr_gate(body: bytes, store: SentinelDB) -> Dict[str, Any]:
     git_dir = str(project.get("git_url") or "")
     scans = [s for s in store.list_scans(project["id"]) if s.get("status") == "completed"]
     baseline = store.get_findings(scan_id=scans[1]["id"], project_id=project["id"]) if len(scans) > 1 else []
+    commit_sha = str(
+        data.get("after")
+        or (data.get("pull_request") or {}).get("head", {}).get("sha")
+        or (data.get("object_attributes") or {}).get("last_commit", {}).get("id")
+        or "HEAD"
+    )
+    pr_number = data.get("number") or (data.get("object_attributes") or {}).get("iid")
     pr_check = PRCheckService.build_pr_check_payload(
         project=project,
         findings=findings,
         baseline_findings=baseline,
         repo_path=git_dir if os.path.isdir(git_dir) else None,
-        commit_sha=str(data.get("after") or (data.get("pull_request") or {}).get("head", {}).get("sha") or "HEAD"),
-        pr_number=data.get("number"),
+        commit_sha=commit_sha,
+        pr_number=pr_number,
     )
+
+    changed_files = _extract_changed_files(data)
+    scan_id: Optional[str] = None
+    scan_triggered = False
+    has_scannable_source = bool(git_dir and (os.path.isdir(git_dir) or git_dir.startswith(("http://", "https://", "ssh://"))))
+    is_trigger_event = bool(data.get("ref") or data.get("pull_request") or data.get("object_attributes") or data.get("commits"))
+    if auto_scan and is_trigger_event and has_scannable_source:
+        from nexus_core.models import AnalysisDepth
+        from nexus_worker.pipeline import run_scan_pipeline
+
+        scan_id = store.create_scan(
+            project_id=project["id"],
+            project_name=project["name"],
+            scan_type="incremental",
+            ref=branch,
+        )
+        scan_triggered = True
+        if background_tasks is not None:
+            background_tasks.add_task(
+                run_scan_pipeline,
+                project_id=project["id"],
+                scan_id=scan_id,
+                workspace_path=git_dir if os.path.isdir(git_dir) else None,
+                scan_type="incremental",
+                ref=branch,
+                changed_files=changed_files or None,
+                analysis_depth=AnalysisDepth.AST,
+                store=store,
+            )
+
     return {
         "project_id": project["id"],
+        "project_name": project["name"],
+        "auto_registered": auto_registered,
+        "scan_triggered": scan_triggered,
+        "scan_id": scan_id,
+        "changed_files": changed_files,
         "gate_status": pr_check["ci_gate"]["status"],
         "passed": pr_check["passed"],
         "pr_comment_markdown": pr_check["check_markdown"],
@@ -305,6 +435,7 @@ def _evaluate_webhook_pr_gate(body: bytes, store: SentinelDB) -> Dict[str, Any]:
 @router.post("/integrations/webhooks/inbound/github")
 async def inbound_github_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     x_hub_signature_256: str = Header(default=""),
     x_github_delivery: str = Header(default=""),
     x_nexus_timestamp: Optional[str] = Header(default=None),
@@ -317,13 +448,15 @@ async def inbound_github_webhook(
     ok, msg = replay_guard.verify_and_record(x_github_delivery, x_nexus_timestamp)
     if not ok:
         raise HTTPException(status_code=409, detail=msg)
-    pr_eval = _evaluate_webhook_pr_gate(body, store)
+    pr_eval = _handle_git_webhook_event(body, store, provider="github", background_tasks=background_tasks)
+    _record_webhook_delivery(store, provider="github", delivery_id=x_github_delivery, status_str="accepted", summary=pr_eval)
     return {"accepted": True, "delivery_id": x_github_delivery, **pr_eval}
 
 
 @router.post("/integrations/webhooks/inbound/gitlab")
 async def inbound_gitlab_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     x_gitlab_token: str = Header(default=""),
     x_gitlab_event_uuid: str = Header(default=""),
     x_nexus_timestamp: Optional[str] = Header(default=None),
@@ -336,7 +469,8 @@ async def inbound_gitlab_webhook(
     ok, msg = replay_guard.verify_and_record(x_gitlab_event_uuid, x_nexus_timestamp)
     if not ok:
         raise HTTPException(status_code=409, detail=msg)
-    pr_eval = _evaluate_webhook_pr_gate(body, store)
+    pr_eval = _handle_git_webhook_event(body, store, provider="gitlab", background_tasks=background_tasks)
+    _record_webhook_delivery(store, provider="gitlab", delivery_id=x_gitlab_event_uuid, status_str="accepted", summary=pr_eval)
     return {"accepted": True, "delivery_id": x_gitlab_event_uuid, **pr_eval}
 
 

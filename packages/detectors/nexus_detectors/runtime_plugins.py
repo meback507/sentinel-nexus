@@ -47,6 +47,82 @@ class DASTEngine:
         grade = "A+" if score >= 95 else "A" if score >= 85 else "B" if score >= 70 else "C" if score >= 55 else "F"
         return {"target_url": target_url, "status": "completed", "status_code": status_code, "score": score, "grade": grade, "findings": findings, "headers": headers_analyzed, "audited_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
 
+    @classmethod
+    def audit_openapi_spec(cls, target_url: str, spec_data: Optional[Any] = None, timeout: int = 5) -> Dict[str, Any]:
+        """Enumerate OpenAPI paths & audit CORS, unauthenticated endpoints, and spec hygiene safely."""
+        import json as _json
+        import yaml as _yaml
+
+        spec: Dict[str, Any] = {}
+        if isinstance(spec_data, dict):
+            spec = spec_data
+        elif isinstance(spec_data, str) and spec_data.strip():
+            try:
+                spec = _json.loads(spec_data)
+            except Exception:
+                try:
+                    loaded = _yaml.safe_load(spec_data)
+                    if isinstance(loaded, dict):
+                        spec = loaded
+                except Exception:
+                    spec = {}
+
+        base_res = cls.audit_url(target_url, timeout=timeout)
+        findings = list(base_res.get("findings") or [])
+        hdrs_norm = {k.lower(): v for k, v in (base_res.get("headers") or {}).items()}
+        if hdrs_norm.get("access-control-allow-origin") == "*" and hdrs_norm.get("access-control-allow-credentials", "").lower() == "true":
+            findings.append({
+                "id": "DAST-CORS-001",
+                "title": "Wildcard CORS With Allow-Credentials Enabled",
+                "type": "dast",
+                "severity": "HIGH",
+                "cwe_id": "CWE-942",
+                "description": "Origin reflection / wildcard CORS alongside credentials exposes authenticated responses cross-origin.",
+                "remediation": "Allowlist explicit trusted origins instead of `*`.",
+            })
+
+        paths = spec.get("paths") if isinstance(spec.get("paths"), dict) else {}
+        probed_paths: List[Dict[str, Any]] = []
+        root_sec = spec.get("security")
+        for path_key, path_item in list(paths.items())[:15]:
+            if not isinstance(path_item, dict):
+                continue
+            for method_name, op in path_item.items():
+                if method_name.lower() not in {"get", "post", "put", "patch", "delete"} or not isinstance(op, dict):
+                    continue
+                op_sec = op.get("security") if "security" in op else root_sec
+                unauthenticated_sensitive = (not op_sec) and any(
+                    tok in path_key.lower() for tok in ("admin", "user", "token", "secret", "key", "export", "delete")
+                )
+                if unauthenticated_sensitive:
+                    findings.append({
+                        "id": f"DAST-AUTH-{len(findings)+1:03d}",
+                        "title": f"Unauthenticated Sensitive OpenAPI Endpoint ({method_name.upper()} {path_key})",
+                        "type": "dast",
+                        "severity": "HIGH",
+                        "cwe_id": "CWE-306",
+                        "description": f"OpenAPI operation `{method_name.upper()} {path_key}` defines no security scheme.",
+                        "remediation": "Attach explicit bearerAuth/OAuth2 security requirement on endpoint or root spec.",
+                    })
+                probed_paths.append({"method": method_name.upper(), "path": path_key, "auth_declared": bool(op_sec)})
+
+        score = max(0, 100 - sum(25 if f.get("severity") == "HIGH" else 12 if f.get("severity") == "MEDIUM" else 5 for f in findings))
+        grade = "A+" if score >= 95 else "A" if score >= 85 else "B" if score >= 70 else "C" if score >= 55 else "F"
+        return {
+            **base_res,
+            "openapi_paths_checked": len(probed_paths),
+            "probed_operations": probed_paths,
+            "findings": findings,
+            "score": score,
+            "grade": grade,
+        }
+
+    @classmethod
+    def scan_target(cls, target_url: str, openapi_spec: Optional[Any] = None, timeout: int = 6) -> Dict[str, Any]:
+        if openapi_spec:
+            return cls.audit_openapi_spec(target_url, spec_data=openapi_spec, timeout=timeout)
+        return cls.audit_url(target_url, timeout=timeout)
+
 
 class RASPEngine:
     SIGNATURES = {
@@ -236,10 +312,44 @@ class VirtualPatchGenerator:
 
 
 class AttackPathEngine:
-    """Correlates code entrypoints, dependencies, secrets, and IaC/K8s posture (CNAPP Bridge)."""
+    """Correlates code entrypoints, dependencies, secrets, IaC/K8s, and live CSPM cloud posture (CNAPP Bridge)."""
+
+    CSPM_SNAPSHOTS: Dict[str, List[Dict[str, str]]] = {}
 
     def __init__(self, db_instance: Any = None) -> None:
         self.db = db_instance
+
+    @classmethod
+    def ingest_cloud_posture(cls, snapshot: Dict[str, Any], project_id: Optional[str] = None) -> Dict[str, Any]:
+        """Parse AWS/GCP/Azure/K8s read-only CSPM posture checks and store for CNAPP graph correlation."""
+        risks: List[Dict[str, str]] = []
+        provider = str(snapshot.get("provider") or "aws").lower()
+        for res in snapshot.get("resources") or []:
+            if not isinstance(res, dict):
+                continue
+            rname = str(res.get("id") or res.get("name") or res.get("arn") or "cloud-resource")
+            rtype = str(res.get("type") or "").lower()
+            if res.get("public_access") or res.get("public") or "0.0.0.0/0" in str(res.get("ingress_cidrs") or ""):
+                risks.append({
+                    "resource": f"{provider}:{rname}",
+                    "posture": "PUBLIC_CLOUD_EXPOSURE",
+                    "detail": f"{rtype or 'Resource'} exposes public ingress or unauthenticated bucket/storage access.",
+                })
+            if res.get("wildcard_iam") or "*:*" in str(res.get("actions") or "") or res.get("admin_role"):
+                risks.append({
+                    "resource": f"{provider}:{rname}",
+                    "posture": "OVER_PRIVILEGED_IAM_ROLE",
+                    "detail": "IAM role/policy permits wildcard admin privileges (`*:*`), enabling lateral cloud takeover.",
+                })
+            if res.get("unencrypted") is True:
+                risks.append({
+                    "resource": f"{provider}:{rname}",
+                    "posture": "UNENCRYPTED_CLOUD_DATASTORE",
+                    "detail": "Datastore lacks KMS at-rest encryption.",
+                })
+        key = project_id or "_portfolio"
+        cls.CSPM_SNAPSHOTS[key] = risks
+        return {"project_id": key, "provider": provider, "cloud_risks_ingested": len(risks), "cloud_risks": risks}
 
     @classmethod
     def _scan_cloud_manifests(cls, workspace_path: Optional[str]) -> List[Dict[str, str]]:
@@ -294,6 +404,10 @@ class AttackPathEngine:
             if str(f.get("type") or "").lower() in {"iac", "container"}
         ]
         cloud_risks = self._scan_cloud_manifests(workspace_path)
+        cspm_key = project_id or "_portfolio"
+        cloud_risks.extend(self.CSPM_SNAPSHOTS.get(cspm_key, []))
+        if cspm_key != "_portfolio":
+            cloud_risks.extend(self.CSPM_SNAPSHOTS.get("_portfolio", []))
 
         paths: List[Dict[str, Any]] = []
         if entries or pivots or iac_findings or cloud_risks:

@@ -18,7 +18,7 @@ from nexus_parse.taint import analyze_file_taint
 logger = logging.getLogger("nexus.parse.joern")
 
 _UNTRUSTED_ARG_RX = re.compile(
-    r"(?:request\.(?:args|form|json|values|getParameter)|req\.(?:query|body|params)|raw_|user_input|user_id|cmd|query)"
+    r"(?:request\.(?:args|form|json|values|getParameter)|req\.(?:query|body|params)|r\.URL\.Query|c\.Query|raw_|user_input|user_id|cmd|query)"
 )
 _CALL_ARG_RX = re.compile(r"\b([A-Za-z_]\w*)\s*\(([^()]*)\)")
 
@@ -42,7 +42,7 @@ class CrossFileCPGAnalyzer:
             return [], 0
 
         # 1. Index every function definition and which parameter indices flow to an internal sink
-        ext_lang = {".py": "python", ".js": "javascript", ".ts": "typescript", ".java": "java"}
+        ext_lang = {".py": "python", ".js": "javascript", ".ts": "typescript", ".java": "java", ".go": "go"}
         skip = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "tests", "test", ".next", "out"}
         files_text: Dict[str, tuple[str, str]] = {}
         # func_name -> list of {file, line, params, sink_cwe, sink_symbol, sink_line, tainted_params}
@@ -79,7 +79,7 @@ class CrossFileCPGAnalyzer:
             tainted_vars: Set[str] = set()
             for idx, ln in enumerate(lines, start=1):
                 if _UNTRUSTED_ARG_RX.search(ln):
-                    m_assign = re.match(r"^\s*(?:const|let|var)?\s*([A-Za-z_]\w*)\s*=", ln)
+                    m_assign = re.match(r"^\s*(?:const|let|var)?\s*([A-Za-z_]\w*)\s*:?=", ln)
                     if m_assign:
                         tainted_vars.add(m_assign.group(1))
                 for m_call in _CALL_ARG_RX.finditer(ln):
@@ -155,21 +155,26 @@ class CrossFileCPGAnalyzer:
     @classmethod
     def _index_generic_callees(cls, rel: str, content: str, lang: str, callee_sinks: Dict[str, List[Dict[str, Any]]]) -> None:
         fn_rx = re.compile(
-            r"(?m)^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+            r"(?m)^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+            r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*(?::[^=]+)?=>"
             r"|^\s*(?:public|private|protected|static)\s+[\w<>\[\]]+\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+            r"|^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(([^)]*)\)"
         )
         lines = content.splitlines()
         for m in fn_rx.finditer(content):
-            fn_name = m.group(1) or m.group(3)
+            fn_name = m.group(1) or m.group(3) or m.group(5) or m.group(7)
             if not fn_name:
                 continue
             start_ln = content.count("\n", 0, m.start()) + 1
             block = "\n".join(lines[max(0, start_ln - 1) : min(len(lines), start_ln + 35)])
-            # Probe param taint in block
-            raw_params = (m.group(2) or m.group(4) or "")
-            p_names = [p.strip().split()[-1] for p in raw_params.split(",") if p.strip()]
+            raw_params = m.group(2) or m.group(4) or m.group(6) or m.group(8) or ""
+            p_names: List[str] = []
+            for p in raw_params.split(","):
+                clean_p = re.sub(r":[^=,]+", "", p).split("=")[0].strip()
+                if clean_p:
+                    p_names.append(clean_p.split()[-1].lstrip("*"))
             probe_prefix = "\n".join(f"var {pn} = req.query.{pn};" for pn in p_names)
-            sub_flows = analyze_file_taint(probe_prefix + "\n" + block, lang)
+            sub_flows = analyze_file_taint(probe_prefix + "\n" + block, "javascript" if lang == "go" else lang)
             for fl in sub_flows:
                 callee_sinks.setdefault(fn_name, []).append({
                     "file_path": rel,

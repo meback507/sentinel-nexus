@@ -496,6 +496,37 @@ class SentinelDB:
                     prev_hash TEXT DEFAULT '',
                     cryptographic_seal TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS api_tokens (
+                    id TEXT PRIMARY KEY,
+                    org_id TEXT DEFAULT 'org_default',
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    token_prefix TEXT NOT NULL,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    role TEXT NOT NULL,
+                    scoped_projects TEXT DEFAULT '[]',
+                    expires_at TEXT,
+                    revoked_at TEXT,
+                    last_used_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS policy_waivers (
+                    id TEXT PRIMARY KEY,
+                    org_id TEXT DEFAULT 'org_default',
+                    project_id TEXT,
+                    finding_id TEXT,
+                    rule_id TEXT,
+                    reason TEXT NOT NULL,
+                    status TEXT DEFAULT 'active',
+                    approved_by TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_waivers_project ON policy_waivers(project_id);
                 """
             )
             self._migrate_existing_columns(conn)
@@ -506,6 +537,8 @@ class SentinelDB:
             "users": [
                 ("org_id", "TEXT DEFAULT 'org_default'"),
                 ("external_sub", "TEXT"),
+                ("mfa_secret", "TEXT DEFAULT ''"),
+                ("mfa_enabled", "INTEGER DEFAULT 0"),
             ],
             "projects": [
                 ("org_id", "TEXT DEFAULT 'org_default'"),
@@ -754,7 +787,227 @@ class SentinelDB:
     def delete_user(self, user_id: str) -> bool:
         with self._get_conn() as conn:
             conn.execute("DELETE FROM project_members WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM api_tokens WHERE user_id = ?", (user_id,))
             cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            return cur.rowcount > 0
+
+    def set_user_mfa(self, user_id: str, secret: str, enabled: bool) -> None:
+        with self._get_conn() as conn:
+            conn.execute(
+                "UPDATE users SET mfa_secret = ?, mfa_enabled = ? WHERE id = ?",
+                (secret, 1 if enabled else 0, user_id),
+            )
+
+    def get_user_mfa(self, user_id: str) -> Dict[str, Any]:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT mfa_secret, mfa_enabled FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                return {"mfa_secret": "", "mfa_enabled": False}
+            return {"mfa_secret": row["mfa_secret"] or "", "mfa_enabled": bool(row["mfa_enabled"])}
+
+    def create_api_token(
+        self,
+        *,
+        user_id: str,
+        name: str,
+        role: str,
+        org_id: str = "org_default",
+        scoped_projects: Optional[List[str]] = None,
+        expires_days: int = 90,
+    ) -> Dict[str, Any]:
+        raw_token = f"nxp_{secrets.token_urlsafe(32)}"
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        token_prefix = raw_token[:12]
+        tid = f"TOK-{uuid.uuid4().hex[:10].upper()}"
+        now = dt.datetime.now(dt.timezone.utc)
+        expires_at = (now + dt.timedelta(days=max(1, int(expires_days)))).isoformat()
+        scopes = [str(p) for p in (scoped_projects or []) if str(p).strip()]
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO api_tokens (
+                    id, org_id, user_id, name, token_prefix, token_hash, role,
+                    scoped_projects, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (tid, org_id, user_id, name.strip() or "CI Token", token_prefix, token_hash, role, json.dumps(scopes), expires_at, now.isoformat()),
+            )
+        return {
+            "id": tid,
+            "name": name.strip() or "CI Token",
+            "token": raw_token,
+            "token_prefix": token_prefix,
+            "role": role,
+            "org_id": org_id,
+            "scoped_projects": scopes,
+            "expires_at": expires_at,
+            "created_at": now.isoformat(),
+        }
+
+    def list_api_tokens(self, *, user_id: Optional[str] = None, org_id: str = "org_default") -> List[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            if user_id:
+                rows = conn.execute(
+                    "SELECT id, org_id, user_id, name, token_prefix, role, scoped_projects, expires_at, revoked_at, last_used_at, created_at "
+                    "FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, org_id, user_id, name, token_prefix, role, scoped_projects, expires_at, revoked_at, last_used_at, created_at "
+                    "FROM api_tokens WHERE org_id = ? ORDER BY created_at DESC",
+                    (org_id,),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["scoped_projects"] = json.loads(d.get("scoped_projects") or "[]")
+                except Exception:
+                    d["scoped_projects"] = []
+                out.append(d)
+            return out
+
+    def revoke_api_token(self, token_id: str, *, user_id: Optional[str] = None, org_id: str = "org_default") -> bool:
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            if user_id:
+                cur = conn.execute(
+                    "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+                    (now, token_id, user_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND org_id = ? AND revoked_at IS NULL",
+                    (now, token_id, org_id),
+                )
+            return cur.rowcount > 0
+
+    def authenticate_api_token(self, raw_token: str) -> Optional[Dict[str, Any]]:
+        if not raw_token or not raw_token.startswith("nxp_"):
+            return None
+        thash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        now = dt.datetime.now(dt.timezone.utc)
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM api_tokens WHERE token_hash = ?", (thash,)).fetchone()
+            if not row or row["revoked_at"]:
+                return None
+            exp_dt = parse_date_safely(row["expires_at"])
+            if exp_dt and exp_dt < now.replace(tzinfo=None):
+                return None
+            user = conn.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+            if not user:
+                return None
+            conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now.isoformat(), row["id"]))
+            try:
+                scoped = json.loads(row["scoped_projects"] or "[]")
+            except Exception:
+                scoped = []
+            user_assigned = self._get_user_assigned_projects_conn(conn, user["id"])
+            effective_projects = scoped if scoped else user_assigned
+            return {
+                "token_id": row["id"],
+                "user_id": user["id"],
+                "username": user["username"],
+                "email": user["email"],
+                "role": row["role"] or user["role"],
+                "org_id": row["org_id"] or user["org_id"] or "org_default",
+                "assigned_projects": effective_projects,
+            }
+
+    def create_waiver(
+        self,
+        *,
+        reason: str,
+        approved_by: str,
+        created_by: str,
+        expires_days: int = 14,
+        expires_at: Optional[str] = None,
+        project_id: Optional[str] = None,
+        finding_id: Optional[str] = None,
+        rule_id: Optional[str] = None,
+        org_id: str = "org_default",
+    ) -> Dict[str, Any]:
+        wid = f"WVR-{uuid.uuid4().hex[:10].upper()}"
+        now = dt.datetime.now(dt.timezone.utc)
+        exp_iso = expires_at or (now + dt.timedelta(days=max(1, min(365, int(expires_days))))).isoformat()
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO policy_waivers (
+                    id, org_id, project_id, finding_id, rule_id, reason, status,
+                    approved_by, created_by, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                """,
+                (
+                    wid,
+                    org_id,
+                    project_id,
+                    finding_id,
+                    rule_id,
+                    reason.strip() or "Approved time-bound exception",
+                    approved_by,
+                    created_by,
+                    exp_iso,
+                    now.isoformat(),
+                ),
+            )
+        return {
+            "id": wid,
+            "org_id": org_id,
+            "project_id": project_id,
+            "finding_id": finding_id,
+            "rule_id": rule_id,
+            "reason": reason.strip() or "Approved time-bound exception",
+            "status": "active",
+            "approved_by": approved_by,
+            "created_by": created_by,
+            "expires_at": exp_iso,
+            "revoked_at": None,
+            "created_at": now.isoformat(),
+        }
+
+    def list_waivers(
+        self,
+        *,
+        org_id: str = "org_default",
+        project_id: Optional[str] = None,
+        active_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        now_naive = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        with self._get_conn() as conn:
+            if project_id:
+                rows = conn.execute(
+                    "SELECT * FROM policy_waivers WHERE org_id = ? AND (project_id = ? OR project_id IS NULL) ORDER BY created_at DESC",
+                    (org_id, project_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM policy_waivers WHERE org_id = ? ORDER BY created_at DESC",
+                    (org_id,),
+                ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            exp_dt = parse_date_safely(d.get("expires_at"))
+            if d.get("revoked_at"):
+                d["effective_status"] = "revoked"
+            elif exp_dt and exp_dt <= now_naive:
+                d["effective_status"] = "expired"
+            else:
+                d["effective_status"] = "active"
+            if active_only and d["effective_status"] != "active":
+                continue
+            out.append(d)
+        return out
+
+    def revoke_waiver(self, waiver_id: str, *, org_id: str = "org_default") -> bool:
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE policy_waivers SET status = 'revoked', revoked_at = ? WHERE id = ? AND org_id = ? AND revoked_at IS NULL",
+                (now, waiver_id, org_id),
+            )
             return cur.rowcount > 0
 
     def assign_user_to_project(self, project_id: str, user_id: str, role: Optional[str] = "member") -> bool:
@@ -841,11 +1094,11 @@ class SentinelDB:
     def create_project(
         self,
         name: str,
-        description: str,
-        git_url: str,
-        git_branch: str,
-        git_pat: str,
-        created_by: str,
+        description: str = "",
+        git_url: str = "",
+        git_branch: str = "main",
+        git_pat: str = "",
+        created_by: str = "system",
         assigned_users: Optional[List[str]] = None,
         *,
         org_id: str = "org_default",

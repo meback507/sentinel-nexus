@@ -11,12 +11,19 @@ export default function IntegrationsPage() {
   const [prCheckRes, setPrCheckRes] = useState<Record<string, unknown> | null>(null);
   const [slaRes, setSlaRes] = useState<Record<string, unknown> | null>(null);
   const [chatOpsCard, setChatOpsCard] = useState<Record<string, unknown> | null>(null);
+  const [deliveries, setDeliveries] = useState<Array<Record<string, unknown>>>([]);
+  const [k8sImage, setK8sImage] = useState("nginx:1.27-alpine");
+  const [k8sSeal, setK8sSeal] = useState("");
+  const [k8sRes, setK8sRes] = useState<Record<string, unknown> | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   useEffect(() => {
     apiFetch<Record<string, unknown>>("/integrations/webhooks").then(setWebhooks).catch(() => {});
     apiFetch<Record<string, unknown>>("/audit/verify").then(setAuditOk).catch(() => {});
     apiFetch<Record<string, unknown>>("/policies").then(setPolicy).catch(() => {});
+    apiFetch<{ items: Array<Record<string, unknown>> }>("/integrations/webhooks/deliveries")
+      .then((d) => setDeliveries(d.items || []))
+      .catch(() => {});
   }, []);
 
   const runPrCheck = async () => {
@@ -63,6 +70,50 @@ export default function IntegrationsPage() {
       setChatOpsCard(res);
     } catch (e) {
       setActionMsg(e instanceof Error ? e.message : "Could not generate ChatOps card");
+    }
+  };
+
+  const toggleWebhookFlag = async (field: "auto_scan_on_webhook" | "auto_register_projects") => {
+    setActionMsg(null);
+    const nextCfg = { ...(webhooks || {}), [field]: !Boolean((webhooks || {})[field]) };
+    try {
+      const res = await apiFetch<{ config: Record<string, unknown> }>("/integrations/webhooks", {
+        method: "PUT",
+        body: JSON.stringify(nextCfg),
+      });
+      setWebhooks(res.config || nextCfg);
+      setActionMsg(`Updated webhook ${field} = ${String(nextCfg[field])}`);
+    } catch (e) {
+      setActionMsg(e instanceof Error ? e.message : "Failed to update webhook settings (Admin required)");
+    }
+  };
+
+  const testK8sAdmission = async () => {
+    setActionMsg(null);
+    const pid = window.localStorage.getItem("nexus_project_id") || undefined;
+    try {
+      const res = await apiFetch<Record<string, unknown>>("/runtime/k8s/admission", {
+        method: "POST",
+        body: JSON.stringify({
+          apiVersion: "admission.k8s.io/v1",
+          kind: "AdmissionReview",
+          request: {
+            uid: "ui-admission-check",
+            namespace: "production",
+            object: {
+              metadata: {
+                name: "sample-workload",
+                labels: pid ? { "nexus.sentinel/project-id": pid } : {},
+                annotations: k8sSeal.trim() ? { "nexus.sentinel/threatgate-seal": k8sSeal.trim() } : {},
+              },
+              spec: { containers: [{ name: "app", image: k8sImage }] },
+            },
+          },
+        }),
+      });
+      setK8sRes(res);
+    } catch (e) {
+      setActionMsg(e instanceof Error ? e.message : "Kubernetes admission simulation failed");
     }
   };
 
@@ -148,6 +199,67 @@ export default function IntegrationsPage() {
           <pre className="text-xs font-mono bg-paper p-2.5 rounded border border-border overflow-x-auto max-h-56">
             {JSON.stringify(auditOk || {}, null, 2)}
           </pre>
+        </div>
+      </div>
+
+      <div className="mb-6 grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+        <div className="rounded-card border border-border bg-surface p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Webhook Auto-Scan &amp; CLI --diff Gate</h2>
+            <div className="flex gap-2">
+              <button
+                onClick={() => toggleWebhookFlag("auto_scan_on_webhook")}
+                className="px-2.5 py-1 rounded border border-border hover:bg-surface-subtle font-mono text-[11px]"
+              >
+                Auto-Scan: {webhooks?.auto_scan_on_webhook !== false ? "ON" : "OFF"}
+              </button>
+              <button
+                onClick={() => toggleWebhookFlag("auto_register_projects")}
+                className="px-2.5 py-1 rounded border border-border hover:bg-surface-subtle font-mono text-[11px]"
+              >
+                Auto-Register: {webhooks?.auto_register_projects !== false ? "ON" : "OFF"}
+              </button>
+            </div>
+          </div>
+          <p className="text-ink-muted">
+            Signed GitHub/GitLab push &amp; PR webhooks auto-discover repositories and launch incremental scans, or gate CI diffs directly:
+          </p>
+          <div className="rounded border border-border bg-paper p-2 font-mono text-[11px] overflow-x-auto">
+            python -m nexus_cli.main scan . --diff origin/main --fail-on ACT_NOW --fail-on-gate
+          </div>
+          <h3 className="text-xs font-semibold pt-1">Inbound Webhook Deliveries ({deliveries.length})</h3>
+          <pre className="text-[11px] font-mono bg-paper p-2 rounded border border-border overflow-x-auto max-h-36">
+            {JSON.stringify(deliveries, null, 2)}
+          </pre>
+        </div>
+
+        <div className="rounded-card border border-border bg-surface p-4 space-y-2.5">
+          <h2 className="text-sm font-semibold">Kubernetes ValidatingAdmissionWebhook (/api/v1/runtime/k8s/admission)</h2>
+          <p className="text-ink-muted">
+            Enforces Policy-as-Code, OCI container vulnerability gates, active waivers, and ThreatGate Ed25519 seals at pod deploy time.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              value={k8sImage}
+              onChange={(e) => setK8sImage(e.target.value)}
+              placeholder="Container image (e.g. nginx:1.27-alpine)"
+              className="rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+            />
+            <input
+              value={k8sSeal}
+              onChange={(e) => setK8sSeal(e.target.value)}
+              placeholder="ThreatGate seal annotation (optional)"
+              className="rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+            />
+          </div>
+          <button onClick={testK8sAdmission} className="px-3 py-1.5 rounded bg-primary text-primary-ink font-medium">
+            Simulate K8s AdmissionReview
+          </button>
+          {k8sRes ? (
+            <pre className="text-[11px] font-mono bg-paper p-2 rounded border border-border overflow-x-auto max-h-40">
+              {JSON.stringify(k8sRes, null, 2)}
+            </pre>
+          ) : null}
         </div>
       </div>
 

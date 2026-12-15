@@ -17,13 +17,16 @@ def get_store() -> SentinelDB:
 
 def get_current_actor(
     authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     token: str | None = Query(default=None),
     store: SentinelDB = Depends(get_store),
 ) -> ActorContext:
-    """Extract and verify Bearer JWT (or query `token` for SSE EventSource). Fail closed with 401."""
+    """Extract and verify Bearer JWT, scoped `nxp_` API token, or SSE query token. Fail closed with 401."""
     raw_token: str | None = None
     if authorization and authorization.lower().startswith("bearer "):
         raw_token = authorization.split(" ", 1)[1].strip()
+    elif x_api_key:
+        raw_token = x_api_key.strip()
     elif token:
         raw_token = token.strip()
 
@@ -32,6 +35,22 @@ def get_current_actor(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
             headers={"WWW-Authenticate": "Bearer"},
+        )
+    if raw_token.startswith("nxp_"):
+        tok_ctx = store.authenticate_api_token(raw_token)
+        if not tok_ctx:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid, expired, or revoked API token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return ActorContext(
+            user_id=str(tok_ctx["user_id"]),
+            username=str(tok_ctx["username"]),
+            email=str(tok_ctx.get("email") or ""),
+            role=str(tok_ctx["role"]),
+            org_id=str(tok_ctx.get("org_id") or "org_default"),
+            assigned_projects=tuple(tok_ctx.get("assigned_projects") or ()),
         )
     payload = decode_and_verify_token(raw_token)
     return payload_to_actor(payload, store=store)

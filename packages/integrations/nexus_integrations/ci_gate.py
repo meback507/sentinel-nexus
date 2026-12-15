@@ -12,49 +12,169 @@ DEFAULT_POLICY: Dict[str, Any] = {
     "max_critical": 0,
     "max_high": 5,
     "max_medium": 50,
+    "max_act_now": 0,
     "max_composite_risk": 90.0,
     "max_breach_prob": 0.90,
+    "block_reachable_cwes": ["CWE-89", "CWE-78", "CWE-94", "CWE-502"],
+    "blocked_licenses": ["GPL-3.0", "AGPL-3.0", "SSPL"],
+    "require_threatgate_seal": False,
 }
 
 
+class PolicyAsCodeParser:
+    """Parse and serialize declarative `.sentinel-policy.yaml` rules cleanly."""
+
+    @staticmethod
+    def parse_yaml(yaml_text: str) -> Dict[str, Any]:
+        import yaml
+
+        loaded = yaml.safe_load(yaml_text) or {}
+        if not isinstance(loaded, dict):
+            raise ValueError("Policy-as-Code YAML must be a mapping/object")
+        rules = loaded.get("policy") if isinstance(loaded.get("policy"), dict) else loaded
+        merged = dict(DEFAULT_POLICY)
+        for key in (
+            "fail_on_cisa_kev",
+            "fail_on_secrets",
+            "max_critical",
+            "max_high",
+            "max_medium",
+            "max_act_now",
+            "max_composite_risk",
+            "max_breach_prob",
+            "require_threatgate_seal",
+        ):
+            if key in rules:
+                merged[key] = rules[key]
+        if "block_reachable_cwes" in rules and isinstance(rules["block_reachable_cwes"], list):
+            merged["block_reachable_cwes"] = [str(c).upper().strip() for c in rules["block_reachable_cwes"] if str(c).strip()]
+        if "blocked_licenses" in rules and isinstance(rules["blocked_licenses"], list):
+            merged["blocked_licenses"] = [str(lic).upper().strip() for lic in rules["blocked_licenses"] if str(lic).strip()]
+        return merged
+
+    @staticmethod
+    def to_yaml(policy: Dict[str, Any]) -> str:
+        import yaml
+
+        clean = {k: policy.get(k, v) for k, v in DEFAULT_POLICY.items()}
+        return yaml.safe_dump({"version": "1.0", "policy": clean}, sort_keys=False)
+
+
 class PolicyStudio:
-    """Manages global and project-specific AppSec enforcement policies."""
+    """Manages global and project-specific AppSec Policy-as-Code rules & time-bound waivers."""
 
     def __init__(self) -> None:
         self._policies: Dict[str, Dict[str, Any]] = {}
 
-    def get_policy(self, project_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_policy(self, project_id: Optional[str] = None, store: Any = None) -> Dict[str, Any]:
+        if store is not None:
+            for key in ([f"policy_as_code:{project_id}"] if project_id else []) + ["policy_as_code:global"]:
+                saved = store.get_integration(key)
+                if isinstance(saved, dict) and saved:
+                    return {**DEFAULT_POLICY, **{k: v for k, v in saved.items() if k != "yaml"}}
         if project_id and project_id in self._policies:
             return {**DEFAULT_POLICY, **self._policies[project_id]}
+        if "global" in self._policies:
+            return {**DEFAULT_POLICY, **self._policies["global"]}
         return dict(DEFAULT_POLICY)
 
-    def set_policy(self, policy: Dict[str, Any], project_id: Optional[str] = None) -> Dict[str, Any]:
-        merged = {**DEFAULT_POLICY, **policy}
+    def get_policy_yaml(self, project_id: Optional[str] = None, store: Any = None) -> str:
+        if store is not None:
+            for key in ([f"policy_as_code:{project_id}"] if project_id else []) + ["policy_as_code:global"]:
+                saved = store.get_integration(key)
+                if isinstance(saved, dict) and saved.get("yaml"):
+                    return str(saved["yaml"])
+        return PolicyAsCodeParser.to_yaml(self.get_policy(project_id, store=store))
+
+    def set_policy(
+        self,
+        policy: Dict[str, Any] | str,
+        project_id: Optional[str] = None,
+        store: Any = None,
+    ) -> Dict[str, Any]:
+        if isinstance(policy, str):
+            raw_yaml = policy
+            parsed = PolicyAsCodeParser.parse_yaml(raw_yaml)
+        else:
+            parsed = {**DEFAULT_POLICY, **policy}
+            raw_yaml = PolicyAsCodeParser.to_yaml(parsed)
         key = project_id or "global"
-        self._policies[key] = merged
-        return merged
+        self._policies[key] = parsed
+        if store is not None:
+            store.set_integration(f"policy_as_code:{key}", {**parsed, "yaml": raw_yaml})
+        return {**parsed, "yaml": raw_yaml}
 
     def evaluate_gate(self, findings: List[Dict[str, Any]], project_id: Optional[str] = None) -> Dict[str, Any]:
         return QualityGate.evaluate(findings, self.get_policy(project_id))
+
+    def evaluate_with_waivers(
+        self,
+        findings: List[Dict[str, Any]],
+        *,
+        project_id: Optional[str] = None,
+        waivers: Optional[List[Dict[str, Any]]] = None,
+        store: Any = None,
+        repo_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        pol = self.get_policy(project_id, store=store)
+        active_waivers = waivers if waivers is not None else (
+            store.list_waivers(project_id=project_id, active_only=True) if store is not None else []
+        )
+        waived_fids = {str(w.get("finding_id")) for w in active_waivers if w.get("finding_id")}
+        waived_rids = {str(w.get("rule_id")).upper() for w in active_waivers if w.get("rule_id")}
+
+        non_waived: List[Dict[str, Any]] = []
+        waived_items: List[Dict[str, Any]] = []
+        for f in findings:
+            fid = str(f.get("id") or "")
+            rid = str(f.get("rule_id") or "").upper()
+            if (fid and fid in waived_fids) or (rid and rid in waived_rids):
+                waived_items.append({"finding_id": fid, "rule_id": rid, "title": f.get("title")})
+            else:
+                non_waived.append(f)
+
+        gate = QualityGate.evaluate(non_waived, pol, repo_path=repo_path)
+        gate["waived_count"] = len(waived_items)
+        gate["waived_findings"] = waived_items
+        gate["active_waivers_count"] = len(active_waivers)
+        return gate
 
 
 class QualityGate:
     """Evaluates active findings against Sentinel Nexus CI/CD security policy thresholds."""
 
     @staticmethod
-    def evaluate(findings: List[Dict[str, Any]], policy: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def evaluate(
+        findings: List[Dict[str, Any]],
+        policy: Optional[Dict[str, Any]] = None,
+        *,
+        repo_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
         pol = {**DEFAULT_POLICY, **(policy or {})}
         active = [
             f for f in findings
-            if str(f.get("status") or "open").lower() not in {"resolved", "fixed", "false_positive"}
+            if str(f.get("status") or "open").lower() not in {"resolved", "fixed", "false_positive", "waived"}
         ]
         crit = sum(1 for f in active if str(f.get("severity") or f.get("raw_severity") or "").upper() == "CRITICAL")
         high = sum(1 for f in active if str(f.get("severity") or f.get("raw_severity") or "").upper() == "HIGH")
         med = sum(1 for f in active if str(f.get("severity") or f.get("raw_severity") or "").upper() == "MEDIUM")
+        act_now = sum(1 for f in active if str(f.get("quadrant") or "").upper() in {"ACT_NOW", "Q1"})
         kev = sum(1 for f in active if bool(f.get("cisa_kev")))
         secrets_count = sum(
             1 for f in active if str(f.get("type") or f.get("finding_type") or "").lower() in {"secret", "secrets"}
         )
+
+        blocked_cwes = {str(c).upper() for c in (pol.get("block_reachable_cwes") or [])}
+        reachable_cwe_hits = [
+            f for f in active
+            if str(f.get("reachability_status") or "").upper() == "REACHABLE"
+            and str(f.get("cwe_id") or "").upper() in blocked_cwes
+        ]
+        blocked_lics = {str(lic).upper() for lic in (pol.get("blocked_licenses") or [])}
+        license_hits = [
+            f for f in active
+            if str(f.get("license") or "").upper() in blocked_lics
+        ]
 
         reasons: list[str] = []
         if pol.get("fail_on_cisa_kev") and kev > 0:
@@ -67,10 +187,29 @@ class QualityGate:
             reasons.append(f"High findings ({high}) exceed max allowed ({pol.get('max_high')})")
         if med > int(pol.get("max_medium", 50)):
             reasons.append(f"Medium findings ({med}) exceed max allowed ({pol.get('max_medium')})")
+        if act_now > int(pol.get("max_act_now", 0)):
+            reasons.append(f"ACT_NOW findings ({act_now}) exceed Policy-as-Code cap ({pol.get('max_act_now', 0)})")
+        if reachable_cwe_hits:
+            reasons.append(
+                f"Blocked REACHABLE CWE violation(s): {', '.join(sorted({str(x.get('cwe_id')) for x in reachable_cwe_hits}))}"
+            )
+        if license_hits:
+            reasons.append(
+                f"Blocked copyleft/restricted license(s): {', '.join(sorted({str(x.get('license')) for x in license_hits}))}"
+            )
 
         max_comp = max((float(f.get("composite_risk_score") or 0.0) for f in active), default=0.0)
         if max_comp > float(pol.get("max_composite_risk", 90.0)):
             reasons.append(f"Composite risk ({max_comp}) exceeds max allowed ({pol.get('max_composite_risk')})")
+
+        if pol.get("require_threatgate_seal"):
+            tg_ok = False
+            if repo_path and os.path.isdir(repo_path):
+                tg_res = CIQualityGate.evaluate([], policy={"fail_on_act_now": False, "fail_on_asil_d": False, "fail_on_threatgate_tamper": True}, repo_path=repo_path)
+                has_seals = any(f.endswith(".threat.md") for _, _, files in os.walk(repo_path) for f in files)
+                tg_ok = has_seals and tg_res["passed"]
+            if not tg_ok:
+                reasons.append("Policy-as-Code requires valid Ed25519 ThreatGate seal(s)")
 
         passed = len(reasons) == 0
         return {
@@ -83,8 +222,11 @@ class QualityGate:
                 "critical": crit,
                 "high": high,
                 "medium": med,
+                "act_now": act_now,
                 "cisa_kev": kev,
                 "secrets": secrets_count,
+                "reachable_cwe_violations": len(reachable_cwe_hits),
+                "blocked_license_violations": len(license_hits),
                 "max_composite_risk": max_comp,
             },
             "policy_applied": pol,

@@ -56,9 +56,30 @@ export default function SettingsAdminPage() {
   const [llmStatus, setLlmStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [llmBusy, setLlmBusy] = useState(false);
 
+  // Scoped Service API Tokens & TOTP MFA
+  const [apiTokens, setApiTokens] = useState<Array<{ id: string; name: string; token_prefix: string; role: string; expires_at: string; revoked_at?: string | null }>>([]);
+  const [tokName, setTokName] = useState("");
+  const [tokRole, setTokRole] = useState("developer");
+  const [issuedToken, setIssuedToken] = useState<string | null>(null);
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaEnroll, setMfaEnroll] = useState<{ secret: string; otpauth_uri: string } | null>(null);
+  const [mfaCode, setMfaCode] = useState("");
+  const [samlCfg, setSamlCfg] = useState<{ enabled: boolean; issuer: string; sso_url: string; has_cert: boolean } | null>(null);
+  const [samlUrl, setSamlUrl] = useState("");
+  const [samlXml, setSamlXml] = useState("");
+
   const load = () => {
     apiFetch<UserEntry[]>("/auth/users").then(setUsers).catch(() => {});
     apiFetch<{ enabled: boolean; issuer: string; client_id: string }>("/auth/oidc/config").then(setOidc).catch(() => {});
+    apiFetch<{ enabled: boolean; issuer: string; sso_url: string; has_cert: boolean }>("/auth/saml/config")
+      .then(setSamlCfg)
+      .catch(() => {});
+    apiFetch<Array<{ id: string; name: string; token_prefix: string; role: string; expires_at: string; revoked_at?: string | null }>>("/auth/tokens")
+      .then(setApiTokens)
+      .catch(() => {});
+    apiFetch<{ mfa_enabled: boolean }>("/auth/mfa/status")
+      .then((m) => setMfaEnabled(Boolean(m.mfa_enabled)))
+      .catch(() => {});
     apiFetch<LLMConfigState>("/integrations/llm")
       .then((c) => {
         setLlmProvider(c.provider || "none");
@@ -151,6 +172,56 @@ export default function SettingsAdminPage() {
     }
   };
 
+  const createServiceToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    setIssuedToken(null);
+    try {
+      const res = await apiFetch<{ token: string; name: string }>("/auth/tokens", {
+        method: "POST",
+        body: JSON.stringify({ name: tokName || "CI / IDE Token", role: tokRole, expires_days: 90 }),
+      });
+      setIssuedToken(res.token);
+      setTokName("");
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to issue API token");
+    }
+  };
+
+  const revokeServiceToken = async (id: string) => {
+    try {
+      await apiFetch(`/auth/tokens/${id}`, { method: "DELETE" });
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Revoke failed");
+    }
+  };
+
+  const startMfaEnroll = async () => {
+    setMsg(null);
+    try {
+      const res = await apiFetch<{ secret: string; otpauth_uri: string }>("/auth/mfa/enroll", { method: "POST" });
+      setMfaEnroll(res);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "MFA enrollment failed");
+    }
+  };
+
+  const activateMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    try {
+      await apiFetch("/auth/mfa/verify", { method: "POST", body: JSON.stringify({ code: mfaCode }) });
+      setMfaEnabled(true);
+      setMfaEnroll(null);
+      setMfaCode("");
+      setMsg("TOTP Multi-Factor Authentication activated.");
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Invalid TOTP verification code");
+    }
+  };
+
   const createUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setMsg(null);
@@ -180,6 +251,25 @@ export default function SettingsAdminPage() {
       load();
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Failed to update role");
+    }
+  };
+
+  const importSamlMetadata = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    try {
+      const res = await apiFetch<{ entity_id: string; sso_url: string; has_cert: boolean }>("/auth/saml/metadata", {
+        method: "POST",
+        body: JSON.stringify({
+          metadata_url: samlUrl.trim() || undefined,
+          metadata_xml: samlXml.trim() || undefined,
+        }),
+      });
+      setSamlXml("");
+      setMsg(`Imported SAML IdP metadata for EntityID '${res.entity_id}' (cert=${res.has_cert}).`);
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "SAML metadata import failed");
     }
   };
 
@@ -386,6 +476,115 @@ export default function SettingsAdminPage() {
           </table>
         </div>
       </div>
+
+      {/* API Tokens & TOTP MFA Controls */}
+      <div className="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-6 text-xs">
+        <div className="rounded-card border border-border bg-surface p-4 space-y-3">
+          <h2 className="text-sm font-semibold">Scoped Service / CI &amp; IDE API Tokens</h2>
+          <form onSubmit={createServiceToken} className="flex flex-wrap gap-2">
+            <input value={tokName} onChange={(e) => setTokName(e.target.value)} required placeholder="Token label (e.g. GitHub Actions CI)" className="flex-1 min-w-[160px] rounded border border-border bg-paper px-2.5 py-1.5" />
+            <select value={tokRole} onChange={(e) => setTokRole(e.target.value)} className="rounded border border-border bg-paper px-2 py-1.5">
+              <option value="developer">developer</option>
+              <option value="secops">secops</option>
+              <option value="auditor">auditor</option>
+              <option value="admin">admin</option>
+            </select>
+            <button type="submit" className="px-3 py-1.5 rounded bg-primary text-primary-ink font-medium">
+              Issue Token
+            </button>
+          </form>
+          {issuedToken ? (
+            <div className="rounded border border-primary/40 bg-primary/10 p-2.5 font-mono text-[11px] break-all">
+              Copy once: <strong>{issuedToken}</strong>
+            </div>
+          ) : null}
+          <div className="divide-y divide-border max-h-40 overflow-y-auto">
+            {apiTokens.map((t) => (
+              <div key={t.id} className="py-1.5 flex items-center justify-between gap-2">
+                <div>
+                  <span className="font-medium">{t.name}</span>{" "}
+                  <span className="font-mono text-ink-muted">({t.token_prefix}… · {t.role})</span>
+                </div>
+                {t.revoked_at ? (
+                  <span className="text-ink-muted font-mono">revoked</span>
+                ) : (
+                  <button type="button" onClick={() => revokeServiceToken(t.id)} className="text-sev-critical hover:underline">
+                    Revoke
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-card border border-border bg-surface p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold">TOTP Multi-Factor Authentication (MFA)</h2>
+            <span className={`font-mono px-2 py-0.5 rounded border ${mfaEnabled ? "border-primary/40 text-primary" : "border-border text-ink-muted"}`}>
+              {mfaEnabled ? "ENABLED" : "DISABLED"}
+            </span>
+          </div>
+          {!mfaEnabled && !mfaEnroll ? (
+            <button type="button" onClick={startMfaEnroll} className="px-3 py-1.5 rounded border border-border hover:bg-surface-subtle font-medium">
+              Enroll TOTP Authenticator
+            </button>
+          ) : null}
+          {mfaEnroll ? (
+            <form onSubmit={activateMfa} className="space-y-2">
+              <div className="rounded border border-border bg-paper p-2.5 font-mono text-[11px] break-all">
+                Secret: <strong>{mfaEnroll.secret}</strong>
+              </div>
+              <div className="flex gap-2">
+                <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} required maxLength={6} placeholder="6-digit code" className="flex-1 rounded border border-border bg-paper px-2.5 py-1.5 font-mono" />
+                <button type="submit" className="px-3 py-1.5 rounded bg-primary text-primary-ink font-medium">
+                  Verify &amp; Enable
+                </button>
+              </div>
+            </form>
+          ) : null}
+        </div>
+      </div>
+
+      {/* SAML 2.0 IdP XML Metadata Auto-Import */}
+      <form onSubmit={importSamlMetadata} className="mt-6 rounded-card border border-border bg-surface p-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Enterprise SAML 2.0 IdP XML Metadata Auto-Import</h2>
+            <p className="text-ink-muted">
+              Import Okta, Microsoft Entra ID, or Ping Identity EntityDescriptor XML (XXE-protected) to auto-configure SAML SSO issuer &amp; X.509 signing cert.
+            </p>
+          </div>
+          <span className={`font-mono px-2 py-0.5 rounded border ${samlCfg?.enabled ? "border-primary/40 text-primary" : "border-border text-ink-muted"}`}>
+            {samlCfg?.enabled ? `ACTIVE · ${samlCfg.issuer}` : "NOT CONFIGURED"}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="space-y-2">
+            <input
+              type="url"
+              value={samlUrl}
+              onChange={(e) => setSamlUrl(e.target.value)}
+              placeholder="Optional IdP Metadata URL (https://idp.company.com/metadata.xml)"
+              className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono"
+            />
+            {samlCfg?.sso_url ? (
+              <div className="rounded border border-border bg-paper px-2.5 py-2 font-mono text-[11px] text-ink-muted">
+                SSO Endpoint: {samlCfg.sso_url} · X.509 Cert: {samlCfg.has_cert ? "Pinned" : "Missing"}
+              </div>
+            ) : null}
+          </div>
+          <textarea
+            rows={4}
+            value={samlXml}
+            onChange={(e) => setSamlXml(e.target.value)}
+            placeholder="Or paste <md:EntityDescriptor entityID='...'> XML metadata here"
+            className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono text-[11px]"
+          />
+        </div>
+        <button type="submit" className="px-4 py-1.5 rounded bg-primary text-primary-ink font-medium">
+          Import SAML Metadata
+        </button>
+      </form>
     </AppShell>
   );
 }

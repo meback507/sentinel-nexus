@@ -144,6 +144,25 @@ export default function FindingsWorkbenchPage() {
     }
   };
 
+  const handleIssueWaiver = async (f: FindingItem) => {
+    setActionMsg(null);
+    try {
+      const w = await apiFetch<{ id: string; expires_at: string }>("/waivers", {
+        method: "POST",
+        body: JSON.stringify({
+          project_id: f.project_id,
+          finding_id: f.id,
+          rule_id: f.rule_id,
+          reason: "Temporary finding waiver from Findings Workbench",
+          expires_days: 14,
+        }),
+      });
+      setActionMsg(`Time-bound waiver ${w.id} issued (expires ${w.expires_at.slice(0, 10)}).`);
+    } catch (e) {
+      setActionMsg(e instanceof Error ? e.message : "Waiver creation requires SecOps/Admin permission");
+    }
+  };
+
   const snippetLines = (detail?.code_snippet || "").split("\n");
 
   return (
@@ -388,9 +407,14 @@ export default function FindingsWorkbenchPage() {
                     False pos.
                   </button>
                 </div>
-                <button onClick={() => handleTriage(detail.id, "accepted")} className="w-full px-2.5 py-1.5 rounded border border-border hover:bg-surface-subtle">
-                  Accept risk
-                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button onClick={() => handleTriage(detail.id, "accepted")} className="px-2.5 py-1.5 rounded border border-border hover:bg-surface-subtle">
+                    Accept risk
+                  </button>
+                  <button onClick={() => handleIssueWaiver(detail)} className="px-2.5 py-1.5 rounded border border-border hover:bg-surface-subtle">
+                    Waive (14d)
+                  </button>
+                </div>
                 <button
                   onClick={() => handleProposeFix(detail.id)}
                   className="w-full px-2.5 py-1.5 rounded border border-signal-ai/40 bg-signal-ai/10 text-signal-ai font-medium"

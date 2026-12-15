@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,6 +13,7 @@ from nexus_db.rls import ActorContext
 from nexus_db.sqlite_store import SentinelDB
 from nexus_ml.registry import ModelRecord, ModelRegistryService
 from nexus_ml.trainer import TrainingJobService
+from nexus_worker.scheduler import scan_scheduler
 from nexus_worker.tasks import sync_threat_intel_task
 
 router = APIRouter(prefix="/models", tags=["models"])
@@ -69,21 +71,70 @@ def register_candidate_model(
     return saved
 
 
+class RetrainScheduleRequest(BaseModel):
+    enabled: bool
+    interval_hours: int = 24
+
+
 @router.post("/retrain")
 def trigger_retrain(
     actor: ActorContext = Depends(require_action("models:admin")),
     store: SentinelDB = Depends(get_store),
 ) -> dict:
-    """Execute Diagram 06 training jobs (FP classifier, forecast model, variant tier blend)."""
+    """Execute all 4 Diagram 06 training jobs (FP classifier, forecast, variant blend, embedding fine-tune)."""
     trainer = TrainingJobService()
     fp_res = trainer.run_fp_training_job(store, _registry)
     fc_res = trainer.run_forecast_training_job(store, _registry)
     var_res = trainer.run_variant_calibration_job(store, _registry)
+    emb_res = trainer.run_embedding_finetune_job(store, _registry)
     return {
         "status": "completed",
         "fp_job": fp_res,
         "forecast_job": fc_res,
         "variant_job": var_res,
+        "embedding_job": emb_res,
+    }
+
+
+@router.get("/retrain/schedule")
+def get_retrain_schedule(
+    actor: ActorContext = Depends(require_action("models:admin")),
+) -> dict:
+    return scan_scheduler.get_retrain_schedule()
+
+
+@router.put("/retrain/schedule")
+def update_retrain_schedule(
+    req: RetrainScheduleRequest,
+    actor: ActorContext = Depends(require_action("models:admin")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    sched = scan_scheduler.set_retrain_schedule(enabled=req.enabled, interval_hours=req.interval_hours)
+    store.set_integration("ml_retrain_schedule", sched)
+    store.append_audit_log(
+        event_type="ml.retrain_schedule_updated",
+        user=actor.username,
+        user_id=actor.user_id,
+        org_id=actor.org_id,
+        details=sched,
+    )
+    return sched
+
+
+@router.get("/mlflow-status")
+def get_mlflow_and_s3_status(
+    actor: ActorContext = Depends(require_action("models:admin")),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    models = store.list_models()
+    s3_synced = sum(1 for m in models if str(m.get("artifact_uri") or "").startswith("s3://"))
+    return {
+        "mlflow_tracking_uri": os.getenv("MLFLOW_TRACKING_URI", ""),
+        "s3_endpoint": os.getenv("S3_ENDPOINT") or os.getenv("MINIO_ENDPOINT") or "",
+        "s3_bucket": os.getenv("S3_BUCKET") or "nexus",
+        "total_registered_models": len(models),
+        "remote_s3_artifacts": s3_synced,
+        "embedding_adapter": store.get_active_model("code_embedding_adapter"),
     }
 
 

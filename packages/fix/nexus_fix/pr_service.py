@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import os
 import re
+import urllib.parse
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +19,13 @@ def _parse_github_owner_repo(repo_url: str) -> Optional[tuple[str, str]]:
     if not m:
         return None
     return m.group(1), m.group(2)
+
+
+def _parse_gitlab_host_project(repo_url: str) -> Optional[tuple[str, str]]:
+    m = re.search(r"^(?:https?://|ssh://git@|git@)([^/:]+)[:/](.+?)(?:\.git)?$", (repo_url or "").strip())
+    if not m or "gitlab" not in m.group(1).lower():
+        return None
+    return m.group(1), m.group(2).strip("/")
 
 
 class PRService:
@@ -66,6 +74,7 @@ class PRService:
         remote_status: Dict[str, Any] = {"mode": "dry_run", "remote_pr_created": False}
         token = (vcs_token or os.getenv("GITHUB_TOKEN") or os.getenv("GITLAB_TOKEN") or "").strip()
         gh_pair = _parse_github_owner_repo(repo_url)
+        gl_pair = _parse_gitlab_host_project(repo_url)
 
         if execute_remote and token and gh_pair:
             owner, repo = gh_pair
@@ -98,6 +107,33 @@ class PRService:
                     remote_status = {"mode": "live_github", "remote_pr_created": False, "http_status": resp.status_code}
             except Exception as exc:
                 remote_status = {"mode": "live_github", "remote_pr_created": False, "error": str(exc)}
+        elif execute_remote and token and gl_pair:
+            gl_host, gl_proj = gl_pair
+            encoded_proj = urllib.parse.quote(gl_proj, safe="")
+            try:
+                resp = requests.post(
+                    f"https://{gl_host}/api/v4/projects/{encoded_proj}/merge_requests",
+                    headers={"PRIVATE-TOKEN": token, "Content-Type": "application/json"},
+                    json={
+                        "source_branch": branch_name,
+                        "target_branch": base_branch,
+                        "title": pr_title,
+                        "description": pr_body,
+                    },
+                    timeout=8.0,
+                )
+                if resp.status_code in (200, 201):
+                    pdata = resp.json()
+                    pr_url = pdata.get("web_url", pr_url)
+                    remote_status = {
+                        "mode": "live_gitlab",
+                        "remote_pr_created": True,
+                        "mr_iid": pdata.get("iid"),
+                    }
+                else:
+                    remote_status = {"mode": "live_gitlab", "remote_pr_created": False, "http_status": resp.status_code}
+            except Exception as exc:
+                remote_status = {"mode": "live_gitlab", "remote_pr_created": False, "error": str(exc)}
 
         return {
             "success": True,

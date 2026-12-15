@@ -2,30 +2,63 @@
 
 import React, { useState } from "react";
 import { AppShell } from "@/components/AppShell";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, getApiOrigin, getAuthToken } from "@/lib/api";
 
 export default function CopilotPlaygroundPage() {
   const [query, setQuery] = useState("How do I resolve the highest severity vulnerabilities in this project?");
   const [answer, setAnswer] = useState<string>("");
   const [answerMeta, setAnswerMeta] = useState<string>("");
+  const [streaming, setStreaming] = useState(false);
   const [code, setCode] = useState("import os\nos.system(user_input)");
   const [playResult, setPlayResult] = useState<string>("");
 
   const askCopilot = async () => {
-    setAnswer("Generating remediation guidance...");
+    setAnswer("Streaming remediation guidance...");
     setAnswerMeta("");
+    setStreaming(true);
     try {
       const pid = window.localStorage.getItem("nexus_project_id") || undefined;
-      const res = await apiFetch<{ reply?: string; provider?: string; model?: string }>("/copilot/chat", {
+      const tok = getAuthToken();
+      const hdrs: Record<string, string> = { "Content-Type": "application/json" };
+      if (tok) hdrs.Authorization = `Bearer ${tok}`;
+      const resp = await fetch(`${getApiOrigin()}/api/v1/copilot/chat/stream`, {
         method: "POST",
+        headers: hdrs,
         body: JSON.stringify({ query, project_id: pid }),
       });
-      setAnswer(res.reply || JSON.stringify(res, null, 2));
-      if (res.provider && res.model) {
-        setAnswerMeta(`${res.provider} · ${res.model}`);
+      if (!resp.ok || !resp.body) {
+        const res = await apiFetch<{ reply?: string; provider?: string; model?: string }>("/copilot/chat", {
+          method: "POST",
+          body: JSON.stringify({ query, project_id: pid }),
+        });
+        setAnswer(res.reply || JSON.stringify(res, null, 2));
+        if (res.provider && res.model) setAnswerMeta(`${res.provider} · ${res.model}`);
+        return;
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let acc = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const ln of decoder.decode(value, { stream: true }).split("\n")) {
+          if (!ln.startsWith("data:")) continue;
+          try {
+            const ev = JSON.parse(ln.slice(5).trim());
+            if (ev.provider && ev.model) setAnswerMeta(`${ev.provider} · ${ev.model}`);
+            if (ev.delta) {
+              acc += ev.delta;
+              setAnswer(acc);
+            }
+          } catch {
+            // partial frame
+          }
+        }
       }
     } catch (e) {
       setAnswer(e instanceof Error ? e.message : "Copilot query failed");
+    } finally {
+      setStreaming(false);
     }
   };
 

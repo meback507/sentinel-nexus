@@ -10,10 +10,15 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [bootstrapMode, setBootstrapMode] = useState(false);
   const [ssoMode, setSsoMode] = useState(false);
+  const [ssoProvider, setSsoProvider] = useState<"oidc" | "saml">("oidc");
   const [ssoEmail, setSsoEmail] = useState("");
+  const [samlResponseB64, setSamlResponseB64] = useState("");
   const [oidcCfg, setOidcCfg] = useState<{ enabled: boolean; issuer: string; client_id: string } | null>(null);
+  const [samlCfg, setSamlCfg] = useState<{ enabled: boolean; issuer: string; sso_url: string; has_cert: boolean } | null>(null);
   const [email, setEmail] = useState("");
   const [bootstrapToken, setBootstrapToken] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [showMfaInput, setShowMfaInput] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -21,7 +26,28 @@ export default function LoginPage() {
     apiFetch<{ enabled: boolean; issuer: string; client_id: string }>("/auth/oidc/config")
       .then(setOidcCfg)
       .catch(() => {});
+    apiFetch<{ enabled: boolean; issuer: string; sso_url: string; has_cert: boolean }>("/auth/saml/config")
+      .then(setSamlCfg)
+      .catch(() => {});
   }, []);
+
+  const handleSamlLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ access_token: string }>("/auth/saml/callback", {
+        method: "POST",
+        body: JSON.stringify({ saml_response: samlResponseB64.trim() }),
+      });
+      setAuthToken(res.access_token);
+      router.push("/");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "SAML 2.0 authentication failed");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleOidcLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,12 +84,20 @@ export default function LoginPage() {
       }
       const res = await apiFetch<{ access_token: string }>("/auth/login", {
         method: "POST",
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({
+          username,
+          password,
+          totp_code: totpCode.trim() || undefined,
+        }),
       });
       setAuthToken(res.access_token);
       router.push("/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Authentication failed");
+      const msg = err instanceof Error ? err.message : "Authentication failed";
+      if (msg.toLowerCase().includes("totp") || msg.toLowerCase().includes("mfa")) {
+        setShowMfaInput(true);
+      }
+      setError(msg);
     } finally {
       setLoading(false);
     }
@@ -91,29 +125,75 @@ export default function LoginPage() {
         ) : null}
 
         {ssoMode ? (
-          <form onSubmit={handleOidcLogin} className="space-y-3.5">
-            <div className="rounded border border-border bg-paper px-3 py-2 text-xs text-ink-muted">
-              Enterprise OIDC Issuer: <span className="font-mono text-ink">{oidcCfg?.issuer || "Configure OIDC_ISSUER in server env"}</span>
+          <div className="space-y-3.5">
+            <div className="flex gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setSsoProvider("oidc")}
+                className={`flex-1 py-1.5 rounded border font-medium ${ssoProvider === "oidc" ? "border-primary bg-primary/10 text-primary" : "border-border text-ink-muted"}`}
+              >
+                OIDC SSO {oidcCfg?.enabled ? "(Ready)" : ""}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSsoProvider("saml")}
+                className={`flex-1 py-1.5 rounded border font-medium ${ssoProvider === "saml" ? "border-primary bg-primary/10 text-primary" : "border-border text-ink-muted"}`}
+              >
+                SAML 2.0 {samlCfg?.enabled ? "(Ready)" : ""}
+              </button>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-ink mb-1">Corporate SSO Email</label>
-              <input
-                type="email"
-                value={ssoEmail}
-                onChange={(e) => setSsoEmail(e.target.value)}
-                required
-                className="w-full rounded-md border border-border bg-paper px-3 py-2 text-sm text-ink"
-                placeholder="engineer@company.com"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full rounded-md bg-signal-ai text-white py-2 text-sm font-medium hover:opacity-95 disabled:opacity-60"
-            >
-              {loading ? "Exchanging OIDC token..." : "Sign In via OIDC SSO"}
-            </button>
-          </form>
+
+            {ssoProvider === "oidc" ? (
+              <form onSubmit={handleOidcLogin} className="space-y-3.5">
+                <div className="rounded border border-border bg-paper px-3 py-2 text-xs text-ink-muted">
+                  Enterprise OIDC Issuer: <span className="font-mono text-ink">{oidcCfg?.issuer || "Configure OIDC_ISSUER in server env"}</span>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink mb-1">Corporate SSO Email</label>
+                  <input
+                    type="email"
+                    value={ssoEmail}
+                    onChange={(e) => setSsoEmail(e.target.value)}
+                    required
+                    className="w-full rounded-md border border-border bg-paper px-3 py-2 text-sm text-ink"
+                    placeholder="engineer@company.com"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full rounded-md bg-signal-ai text-white py-2 text-sm font-medium hover:opacity-95 disabled:opacity-60"
+                >
+                  {loading ? "Exchanging OIDC token..." : "Sign In via OIDC SSO"}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleSamlLogin} className="space-y-3.5">
+                <div className="rounded border border-border bg-paper px-3 py-2 text-xs text-ink-muted space-y-0.5">
+                  <div>SAML IdP Issuer: <span className="font-mono text-ink">{samlCfg?.issuer || "Import IdP XML in Settings"}</span></div>
+                  {samlCfg?.sso_url ? <div className="truncate font-mono text-[11px]">SSO URL: {samlCfg.sso_url}</div> : null}
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink mb-1">Base64 SAMLResponse Assertion</label>
+                  <textarea
+                    rows={3}
+                    value={samlResponseB64}
+                    onChange={(e) => setSamlResponseB64(e.target.value)}
+                    required
+                    className="w-full rounded-md border border-border bg-paper px-3 py-2 text-xs font-mono text-ink"
+                    placeholder="PHNhbWxwOlJlc3BvbnNlIC4uLg=="
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full rounded-md bg-signal-ai text-white py-2 text-sm font-medium hover:opacity-95 disabled:opacity-60"
+                >
+                  {loading ? "Verifying SAML Assertion..." : "Sign In via SAML 2.0"}
+                </button>
+              </form>
+            )}
+          </div>
         ) : (
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <div>
@@ -166,6 +246,19 @@ export default function LoginPage() {
             />
           </div>
 
+          {!bootstrapMode && showMfaInput ? (
+            <div>
+              <label className="block text-xs font-medium text-ink mb-1">6-Digit TOTP MFA Code</label>
+              <input
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                maxLength={6}
+                placeholder="123456"
+                className="w-full rounded-md border border-border bg-paper px-3 py-2 text-sm text-ink font-mono"
+              />
+            </div>
+          ) : null}
+
           <button
             type="submit"
             disabled={loading}
@@ -196,7 +289,7 @@ export default function LoginPage() {
               }}
               className="text-signal-ai hover:underline"
             >
-              {ssoMode ? "Use password login" : `OIDC SSO${oidcCfg?.enabled ? " (Ready)" : ""}`}
+              {ssoMode ? "Use password login" : `Enterprise SSO${oidcCfg?.enabled || samlCfg?.enabled ? " (Ready)" : ""}`}
             </button>
           </div>
           <span className="font-mono">JWT HS256</span>
