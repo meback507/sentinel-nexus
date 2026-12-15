@@ -18,6 +18,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
     "block_reachable_cwes": ["CWE-89", "CWE-78", "CWE-94", "CWE-502"],
     "blocked_licenses": ["GPL-3.0", "AGPL-3.0", "SSPL"],
     "require_threatgate_seal": False,
+    "require_cosign_signature": False,
 }
 
 
@@ -43,6 +44,7 @@ class PolicyAsCodeParser:
             "max_composite_risk",
             "max_breach_prob",
             "require_threatgate_seal",
+            "require_cosign_signature",
         ):
             if key in rules:
                 merged[key] = rules[key]

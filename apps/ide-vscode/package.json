@@ -129,6 +129,12 @@
         "title": "Sentinel: Clear Stored Findings & Diagnostics",
         "category": "Sentinel AppSec",
         "icon": "$(trash)"
+      },
+      {
+        "command": "sentinel.installPrePushHook",
+        "title": "Sentinel: Install Git Pre-Push Security Hook",
+        "category": "Sentinel AppSec",
+        "icon": "$(git-branch)"
       }
     ],
     "menus": {
@@ -219,6 +225,11 @@
           "type": "boolean",
           "default": false,
           "description": "Allow self-signed or unverified SSL/TLS certificates when connecting to Docker or private cloud servers"
+        },
+        "sentinel.enableOnWillSaveGuard": {
+          "type": "boolean",
+          "default": true,
+          "description": "Warn before saving when critical secrets or high-risk taint sinks are detected in the active buffer"
         }
       }
     }

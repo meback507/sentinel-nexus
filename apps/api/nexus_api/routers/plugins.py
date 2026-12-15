@@ -518,6 +518,37 @@ def dispatch_sla_digest(
     return scan_scheduler.dispatch_sla_digest(store=store, project_id=project_id)
 
 
+def _authenticate_machine_or_actor(
+    *,
+    authorization: str,
+    x_api_key: str,
+    machine_header: str,
+    env_secret_name: str,
+    store: SentinelDB,
+    default_actor_name: str = "cluster-agent",
+) -> tuple[str, str]:
+    import hmac as _hmac
+
+    secret = os.getenv(env_secret_name, "").strip()
+    if secret and machine_header and _hmac.compare_digest(machine_header.strip(), secret):
+        return default_actor_name, "org_default"
+    if authorization.startswith("Bearer ") or x_api_key.startswith("nxp_"):
+        tok = x_api_key.strip() if x_api_key.startswith("nxp_") else authorization.split(" ", 1)[1].strip()
+        if tok.startswith("nxp_"):
+            rec = store.authenticate_api_token(tok)
+            if rec:
+                return rec["username"], rec["org_id"]
+        else:
+            from nexus_api.security import decode_and_verify_token
+
+            try:
+                claims = decode_and_verify_token(tok)
+                return str(claims.get("username") or claims.get("sub") or "api-user"), str(claims.get("org_id") or "org_default")
+            except Exception:
+                pass
+    raise HTTPException(status_code=401, detail="Valid authentication token or machine header required")
+
+
 @router.post("/runtime/k8s/admission")
 async def k8s_validating_admission(
     request: Request,
@@ -526,36 +557,18 @@ async def k8s_validating_admission(
     x_nexus_admission_token: str = Header(default=""),
     store: SentinelDB = Depends(get_store),
 ) -> dict:
-    """Kubernetes ValidatingAdmissionWebhook endpoint verifying container images, Policy-as-Code & ThreatGate seals."""
-    import hmac as _hmac
+    """Kubernetes ValidatingAdmissionWebhook endpoint verifying container images, Policy-as-Code, ThreatGate & Cosign signatures."""
     from nexus_detectors.sca import OCIImageScanner
+    from nexus_reports.sbom import CosignSLSAEngine
 
-    actor_name = "k8s-apiserver"
-    org_id = "org_default"
-    adm_secret = os.getenv("K8S_ADMISSION_TOKEN", "").strip()
-    authenticated = False
-    if adm_secret and x_nexus_admission_token and _hmac.compare_digest(x_nexus_admission_token.strip(), adm_secret):
-        authenticated = True
-    elif authorization.startswith("Bearer ") or x_api_key.startswith("nxp_"):
-        tok = x_api_key.strip() if x_api_key.startswith("nxp_") else authorization.split(" ", 1)[1].strip()
-        if tok.startswith("nxp_"):
-            rec = store.authenticate_api_token(tok)
-            if rec:
-                authenticated = True
-                actor_name = rec["username"]
-                org_id = rec["org_id"]
-        else:
-            from nexus_api.security import decode_and_verify_token
-
-            try:
-                claims = decode_and_verify_token(tok)
-                authenticated = True
-                actor_name = str(claims.get("username") or claims.get("sub") or "k8s-user")
-                org_id = str(claims.get("org_id") or "org_default")
-            except Exception:
-                authenticated = False
-    if not authenticated:
-        raise HTTPException(status_code=401, detail="Authentication required for K8s admission review")
+    actor_name, org_id = _authenticate_machine_or_actor(
+        authorization=authorization,
+        x_api_key=x_api_key,
+        machine_header=x_nexus_admission_token,
+        env_secret_name="K8S_ADMISSION_TOKEN",
+        store=store,
+        default_actor_name="k8s-apiserver",
+    )
 
     body = await request.json()
     req_obj = body.get("request") if isinstance(body, dict) and isinstance(body.get("request"), dict) else body
@@ -594,6 +607,20 @@ async def k8s_validating_admission(
         if not seal_val:
             denial_reasons.append("Pod lacks required 'nexus.sentinel/threatgate-seal' attestation annotation")
 
+    if pol.get("require_cosign_signature"):
+        cosign_sig = annotations.get("nexus.sentinel/cosign-signature")
+        cosign_pub = annotations.get("nexus.sentinel/cosign-pubkey")
+        for img in scanned_images:
+            cver = CosignSLSAEngine.verify_cosign_signature(
+                img,
+                signature_b64=cosign_sig,
+                public_key_pem=cosign_pub,
+                certificate_identity=annotations.get("nexus.sentinel/cosign-identity"),
+                certificate_oidc_issuer=annotations.get("nexus.sentinel/cosign-issuer"),
+            )
+            if not cver["verified"]:
+                denial_reasons.append(f"Cosign signature verification failed for `{img}`: {cver.get('reason')}")
+
     allowed = len(denial_reasons) == 0
     store.append_audit_log(
         event_type="k8s.admission_evaluated",
@@ -610,10 +637,157 @@ async def k8s_validating_admission(
             "allowed": allowed,
             "status": {
                 "code": 200 if allowed else 403,
-                "message": "Allowed by Sentinel Nexus Policy-as-Code & ThreatGate"
+                "message": "Allowed by Sentinel Nexus Policy-as-Code, ThreatGate & Cosign"
                 if allowed
                 else "Denied by Sentinel Nexus Admission Policy: " + "; ".join(denial_reasons),
             },
         },
         "evaluation": {"images": scanned_images, "gate": gate, "reasons": denial_reasons},
     }
+
+
+class HARReplayRequest(BaseModel):
+    har_data: Dict[str, Any]
+    auth_headers: Optional[Dict[str, str]] = None
+    test_secondary_headers: Optional[Dict[str, str]] = None
+    execute_live: bool = False
+
+
+class DOMProbeRequest(BaseModel):
+    target_url: str = ""
+    inline_html: Optional[str] = None
+
+
+class CosignVerifyRequest(BaseModel):
+    image_ref: str
+    signature_b64: Optional[str] = None
+    public_key_pem: Optional[str] = None
+    payload_text: Optional[str] = None
+    certificate_identity: Optional[str] = None
+    certificate_oidc_issuer: Optional[str] = None
+
+
+class SLSAVexAttestRequest(BaseModel):
+    project_id: Optional[str] = None
+    project_name: str = "Sentinel-Nexus"
+    commit_sha: str = "HEAD"
+
+
+@router.post("/runtime/dast/har-replay")
+def replay_har_dast(
+    req: HARReplayRequest,
+    actor: ActorContext = Depends(require_action("scans:trigger")),
+) -> dict:
+    return DASTEngine.replay_har_authenticated(
+        req.har_data,
+        auth_headers=req.auth_headers,
+        test_secondary_headers=req.test_secondary_headers,
+        execute_live=req.execute_live,
+    )
+
+
+@router.post("/runtime/dast/dom-probe")
+def probe_browser_dom_dast(
+    req: DOMProbeRequest,
+    actor: ActorContext = Depends(require_action("scans:trigger")),
+) -> dict:
+    return DASTEngine.run_browser_dom_probe(req.target_url, inline_html=req.inline_html)
+
+
+@router.post("/supply-chain/cosign/verify")
+def verify_cosign_image(
+    req: CosignVerifyRequest,
+    actor: ActorContext = Depends(require_action("scans:read")),
+) -> dict:
+    from nexus_reports.sbom import CosignSLSAEngine
+
+    return CosignSLSAEngine.verify_cosign_signature(
+        req.image_ref,
+        signature_b64=req.signature_b64,
+        public_key_pem=req.public_key_pem,
+        payload_text=req.payload_text,
+        certificate_identity=req.certificate_identity,
+        certificate_oidc_issuer=req.certificate_oidc_issuer,
+    )
+
+
+@router.post("/supply-chain/slsa-vex/attest")
+def generate_signed_slsa_vex_attestation(
+    req: SLSAVexAttestRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    from nexus_reports.sbom import CosignSLSAEngine
+
+    proj = store.get_project_by_id(req.project_id) if req.project_id else None
+    pname = str((proj or {}).get("name") or req.project_name)
+    findings = AuthorizationPolicy.filter_findings(actor, store.list_findings(project_id=req.project_id))
+    return CosignSLSAEngine.generate_signed_slsa_vex_bundle(
+        project_name=pname,
+        commit_sha=req.commit_sha,
+        findings=findings,
+    )
+
+
+@router.post("/runtime/ebpf/falco")
+async def ingest_falco_ebpf_telemetry(
+    request: Request,
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+    x_nexus_telemetry_token: str = Header(default=""),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    """Ingest live Kubernetes Falco / Tetragon eBPF telemetry JSON and recalibrate reachability/risk."""
+    from nexus_api.routers.findings import _dict_to_domain_finding
+    from nexus_core.models import Exposure, Reachability, RiskContext
+    from nexus_risk.scorer import NexusRiskScorer
+
+    actor_name, _org_id = _authenticate_machine_or_actor(
+        authorization=authorization,
+        x_api_key=x_api_key,
+        machine_header=x_nexus_telemetry_token,
+        env_secret_name="TELEMETRY_INGEST_TOKEN",
+        store=store,
+        default_actor_name="falco-daemonset",
+    )
+
+    body = await request.json()
+    if isinstance(body, list):
+        events = body
+        default_pid = None
+    elif isinstance(body, dict):
+        events = body.get("events") if isinstance(body.get("events"), list) else [body]
+        default_pid = body.get("project_id")
+    else:
+        raise HTTPException(status_code=400, detail="Expected JSON object or list of Falco eBPF events")
+
+    ingest_res = rasp_engine.ingest_falco_ebpf_events(events, default_project_id=default_pid)
+    scorer = NexusRiskScorer()
+    recalibrated = 0
+    for proj_stat in ingest_res.get("projects_updated", []):
+        pid = proj_stat.get("project_id")
+        if not pid or pid == "default":
+            continue
+        proj = store.get_project_by_id(pid) or {}
+        exp_val = str(proj.get("exposure") or "internal").lower()
+        exp = Exposure(exp_val) if exp_val in {"internet", "internal", "offline"} else Exposure.INTERNAL
+        for f in store.list_findings(project_id=pid):
+            rt = rasp_engine.resolve_runtime_reachability(
+                project_id=pid,
+                package_name=f.get("package_name"),
+                file_path=f.get("file_path"),
+                code_snippet=f.get("code_snippet"),
+            )
+            if rt in {"REACHABLE", "DORMANT"}:
+                dom = _dict_to_domain_finding(f)
+                dom.reachability = Reachability(rt)
+                rres = scorer.score(dom, RiskContext(exposure=exp, reachability=dom.reachability))
+                store.update_finding_reachability(f["id"], rt, rres.risk_score, rres.quadrant.value)
+                recalibrated += 1
+
+    store.append_audit_log(
+        event_type="runtime.ebpf_falco_ingested",
+        user=actor_name,
+        details={"events": len(events), "runtime_alerts": ingest_res["runtime_alerts"], "recalibrated": recalibrated},
+    )
+    return {**ingest_res, "recalibrated_findings": recalibrated}

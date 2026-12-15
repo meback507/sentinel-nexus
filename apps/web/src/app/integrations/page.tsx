@@ -15,6 +15,11 @@ export default function IntegrationsPage() {
   const [k8sImage, setK8sImage] = useState("nginx:1.27-alpine");
   const [k8sSeal, setK8sSeal] = useState("");
   const [k8sRes, setK8sRes] = useState<Record<string, unknown> | null>(null);
+  const [harText, setHarText] = useState('{"log":{"entries":[{"request":{"method":"GET","url":"https://app.local/api/users/42","headers":[]},"response":{"status":200,"headers":[{"name":"Set-Cookie","value":"sid=abc"}]}}]}}');
+  const [domHtml, setDomHtml] = useState("<script>el.innerHTML = location.search</script>");
+  const [dastReplayRes, setDastReplayRes] = useState<Record<string, unknown> | null>(null);
+  const [falcoRule, setFalcoRule] = useState("Outbound connection from container shell");
+  const [falcoRes, setFalcoRes] = useState<Record<string, unknown> | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -114,6 +119,55 @@ export default function IntegrationsPage() {
       setK8sRes(res);
     } catch (e) {
       setActionMsg(e instanceof Error ? e.message : "Kubernetes admission simulation failed");
+    }
+  };
+
+  const runHarAndDomDast = async () => {
+    setActionMsg(null);
+    try {
+      const parsedHar = JSON.parse(harText);
+      const [harOut, domOut] = await Promise.all([
+        apiFetch<Record<string, unknown>>("/runtime/dast/har-replay", {
+          method: "POST",
+          body: JSON.stringify({ har_data: parsedHar, test_secondary_headers: { "X-Role": "guest" } }),
+        }),
+        apiFetch<Record<string, unknown>>("/runtime/dast/dom-probe", {
+          method: "POST",
+          body: JSON.stringify({ inline_html: domHtml }),
+        }),
+      ]);
+      setDastReplayRes({ har_replay: harOut, dom_probe: domOut });
+    } catch (e) {
+      setActionMsg(e instanceof Error ? e.message : "HAR / DOM DAST probe failed");
+    }
+  };
+
+  const ingestFalcoEvent = async () => {
+    setActionMsg(null);
+    const pid = window.localStorage.getItem("nexus_project_id") || "default";
+    try {
+      const res = await apiFetch<Record<string, unknown>>("/runtime/ebpf/falco", {
+        method: "POST",
+        body: JSON.stringify({
+          project_id: pid,
+          events: [
+            {
+              rule: falcoRule,
+              priority: "Warning",
+              output_fields: {
+                "proc.cmdline": "/app/api requests",
+                "fd.name": "/lib/python3.12/site-packages/requests",
+                "k8s.ns.name": "production",
+                "k8s.pod.name": "sentinel-api",
+                "k8s.pod.label.nexus.sentinel/project-id": pid,
+              },
+            },
+          ],
+        }),
+      });
+      setFalcoRes(res);
+    } catch (e) {
+      setActionMsg(e instanceof Error ? e.message : "Falco eBPF telemetry ingestion failed");
     }
   };
 
@@ -258,6 +312,41 @@ export default function IntegrationsPage() {
           {k8sRes ? (
             <pre className="text-[11px] font-mono bg-paper p-2 rounded border border-border overflow-x-auto max-h-40">
               {JSON.stringify(k8sRes, null, 2)}
+            </pre>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Wave 6: Authenticated HAR/DOM DAST & Live Falco eBPF DaemonSet Feed */}
+      <div className="mb-6 grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+        <div className="rounded-card border border-border bg-surface p-4 space-y-2.5">
+          <h2 className="text-sm font-semibold">Authenticated HAR Replay &amp; Playwright DOM DAST</h2>
+          <p className="text-ink-muted">Audits HAR traces for BOLA/IDOR, BFLA, CSRF &amp; unsafe cookies alongside client-side DOM XSS sinks.</p>
+          <textarea rows={3} value={harText} onChange={(e) => setHarText(e.target.value)} aria-label="HAR JSON Trace" className="w-full rounded border border-border bg-paper p-2 font-mono text-[11px]" />
+          <input value={domHtml} onChange={(e) => setDomHtml(e.target.value)} placeholder="HTML / DOM snippet or URL" className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono text-[11px]" />
+          <button onClick={runHarAndDomDast} className="px-3 py-1.5 rounded bg-primary text-primary-ink font-medium">
+            Run HAR Replay &amp; DOM Probe
+          </button>
+          {dastReplayRes ? (
+            <pre className="text-[11px] font-mono bg-paper p-2 rounded border border-border overflow-x-auto max-h-40">
+              {JSON.stringify(dastReplayRes, null, 2)}
+            </pre>
+          ) : null}
+        </div>
+
+        <div className="rounded-card border border-border bg-surface p-4 space-y-2.5">
+          <h2 className="text-sm font-semibold">Live eBPF / Falco Kubernetes Telemetry (/api/v1/runtime/ebpf/falco)</h2>
+          <p className="text-ink-muted">Streams cluster syscall &amp; module-load events from Helm DaemonSet (`falco-daemonset.yaml`) into live reachability weights.</p>
+          <input value={falcoRule} onChange={(e) => setFalcoRule(e.target.value)} placeholder="Falco eBPF rule alert string" className="w-full rounded border border-border bg-paper px-2.5 py-1.5 font-mono" />
+          <div className="rounded border border-border bg-paper p-2 font-mono text-[11px] overflow-x-auto">
+            helm upgrade --install sentinel ./deploy/helm  # deploys sentinel-ebpf-collector DaemonSet
+          </div>
+          <button onClick={ingestFalcoEvent} className="px-3 py-1.5 rounded bg-signal-ai text-white font-medium">
+            Send Sample Falco eBPF Event
+          </button>
+          {falcoRes ? (
+            <pre className="text-[11px] font-mono bg-paper p-2 rounded border border-border overflow-x-auto max-h-40">
+              {JSON.stringify(falcoRes, null, 2)}
             </pre>
           ) : null}
         </div>

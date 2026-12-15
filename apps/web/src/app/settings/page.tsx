@@ -67,12 +67,25 @@ export default function SettingsAdminPage() {
   const [samlCfg, setSamlCfg] = useState<{ enabled: boolean; issuer: string; sso_url: string; has_cert: boolean } | null>(null);
   const [samlUrl, setSamlUrl] = useState("");
   const [samlXml, setSamlXml] = useState("");
+  const [passkeys, setPasskeys] = useState<Array<{ id: string; credential_id: string; label: string; sign_count: number; created_at: string }>>([]);
+  const [pkLabel, setPkLabel] = useState("YubiKey / Platform Passkey");
+  const [scimGroups, setScimGroups] = useState<Array<{ id: string; displayName: string; mapped_role: string; project_ids: string[]; members: Array<{ email: string }> }>>([]);
+  const [scimName, setScimName] = useState("");
+  const [scimRole, setScimRole] = useState("secops");
+  const [scimProjects, setScimProjects] = useState("");
+  const [scimMembers, setScimMembers] = useState("");
 
   const load = () => {
     apiFetch<UserEntry[]>("/auth/users").then(setUsers).catch(() => {});
     apiFetch<{ enabled: boolean; issuer: string; client_id: string }>("/auth/oidc/config").then(setOidc).catch(() => {});
     apiFetch<{ enabled: boolean; issuer: string; sso_url: string; has_cert: boolean }>("/auth/saml/config")
       .then(setSamlCfg)
+      .catch(() => {});
+    apiFetch<Array<{ id: string; credential_id: string; label: string; sign_count: number; created_at: string }>>("/auth/passkeys")
+      .then(setPasskeys)
+      .catch(() => {});
+    apiFetch<{ Resources?: Array<{ id: string; displayName: string; mapped_role: string; project_ids: string[]; members: Array<{ email: string }> }> }>("/auth/scim/v2/Groups")
+      .then((g) => setScimGroups(g.Resources || []))
       .catch(() => {});
     apiFetch<Array<{ id: string; name: string; token_prefix: string; role: string; expires_at: string; revoked_at?: string | null }>>("/auth/tokens")
       .then(setApiTokens)
@@ -270,6 +283,86 @@ export default function SettingsAdminPage() {
       load();
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "SAML metadata import failed");
+    }
+  };
+
+  const toB64u = (buf: ArrayBuffer) =>
+    btoa(String.fromCharCode(...new Uint8Array(buf)))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+
+  const registerPasskey = async () => {
+    setMsg(null);
+    if (!window.PublicKeyCredential || !navigator.credentials?.create) {
+      setMsg("WebAuthn hardware passkeys require HTTPS / localhost in a WebAuthn-capable browser.");
+      return;
+    }
+    try {
+      const begin = await apiFetch<{
+        challenge_id: string;
+        publicKey: { challenge: string; rp: PublicKeyCredentialRpEntity; user: { id: string; name: string; displayName: string }; pubKeyCredParams: PublicKeyCredentialParameters[] };
+      }>("/auth/passkeys/register/begin", { method: "POST", body: JSON.stringify({ label: pkLabel }) });
+
+      const dec = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+      const cred = (await navigator.credentials.create({
+        publicKey: {
+          ...begin.publicKey,
+          challenge: dec(begin.publicKey.challenge),
+          user: { ...begin.publicKey.user, id: dec(begin.publicKey.user.id) },
+        },
+      })) as PublicKeyCredential | null;
+      if (!cred) return;
+      const att = cred.response as AuthenticatorAttestationResponse & { getPublicKey?: () => ArrayBuffer | null };
+      const spki = att.getPublicKey ? att.getPublicKey() : null;
+      if (!spki) {
+        setMsg("Browser did not expose SPKI key directly; use API passkey enrollment endpoint.");
+        return;
+      }
+      await apiFetch("/auth/passkeys/register/finish", {
+        method: "POST",
+        body: JSON.stringify({
+          challenge_id: begin.challenge_id,
+          credential_id: cred.id,
+          label: pkLabel,
+          spki_b64url: toB64u(spki),
+        }),
+      });
+      setMsg(`Registered FIDO2 Passkey '${pkLabel}'.`);
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Passkey registration cancelled or failed");
+    }
+  };
+
+  const deletePasskey = async (id: string) => {
+    await apiFetch(`/auth/passkeys/${id}`, { method: "DELETE" });
+    load();
+  };
+
+  const syncScimGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    try {
+      await apiFetch("/auth/scim/v2/Groups", {
+        method: "POST",
+        body: JSON.stringify({
+          displayName: scimName,
+          mappedRole: scimRole,
+          projectIds: scimProjects.split(",").map((s) => s.trim()).filter(Boolean),
+          members: scimMembers
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((email) => ({ email, value: email })),
+        }),
+      });
+      setScimName("");
+      setScimMembers("");
+      setMsg(`Synced SCIM 2.0 group '${scimName}' → RBAC role '${scimRole}'.`);
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "SCIM group sync failed");
     }
   };
 
@@ -585,6 +678,63 @@ export default function SettingsAdminPage() {
           Import SAML Metadata
         </button>
       </form>
+
+      {/* Wave 6: WebAuthn / FIDO2 Hardware Passkeys & SCIM 2.0 RBAC Sync */}
+      <div className="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-6 text-xs">
+        <div className="rounded-card border border-border bg-surface p-4 space-y-3">
+          <h2 className="text-sm font-semibold">WebAuthn / FIDO2 Hardware Passkeys ({passkeys.length})</h2>
+          <p className="text-ink-muted">Register YubiKey or Touch ID passkeys for passwordless login and privileged governance actions.</p>
+          <div className="flex gap-2">
+            <input value={pkLabel} onChange={(e) => setPkLabel(e.target.value)} placeholder="Passkey label" className="flex-1 rounded border border-border bg-paper px-2.5 py-1.5" />
+            <button type="button" onClick={registerPasskey} className="px-3 py-1.5 rounded bg-primary text-primary-ink font-medium">
+              Enroll Passkey
+            </button>
+          </div>
+          <div className="divide-y divide-border max-h-40 overflow-y-auto">
+            {passkeys.map((pk) => (
+              <div key={pk.id} className="py-1.5 flex items-center justify-between gap-2">
+                <div>
+                  <span className="font-medium">{pk.label}</span>{" "}
+                  <span className="font-mono text-ink-muted">(cnt={pk.sign_count})</span>
+                </div>
+                <button type="button" onClick={() => deletePasskey(pk.id)} className="text-sev-critical hover:underline">
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-card border border-border bg-surface p-4 space-y-3">
+          <h2 className="text-sm font-semibold">SCIM 2.0 Directory Group → Project RBAC Sync ({scimGroups.length})</h2>
+          <form onSubmit={syncScimGroup} className="space-y-2">
+            <div className="grid grid-cols-2 gap-2">
+              <input value={scimName} onChange={(e) => setScimName(e.target.value)} required placeholder="IdP Group (e.g. secops-team)" className="rounded border border-border bg-paper px-2 py-1.5" />
+              <select value={scimRole} onChange={(e) => setScimRole(e.target.value)} className="rounded border border-border bg-paper px-2 py-1.5">
+                <option value="secops">secops</option>
+                <option value="developer">developer</option>
+                <option value="auditor">auditor</option>
+                <option value="admin">admin</option>
+              </select>
+            </div>
+            <input value={scimProjects} onChange={(e) => setScimProjects(e.target.value)} placeholder="Project IDs (comma separated)" className="w-full rounded border border-border bg-paper px-2 py-1.5 font-mono" />
+            <div className="flex gap-2">
+              <input value={scimMembers} onChange={(e) => setScimMembers(e.target.value)} required placeholder="Member emails (alice@acme.com, bob@acme.com)" className="flex-1 rounded border border-border bg-paper px-2 py-1.5" />
+              <button type="submit" className="px-3 py-1.5 rounded bg-primary text-primary-ink font-medium">
+                Sync Group
+              </button>
+            </div>
+          </form>
+          <div className="divide-y divide-border max-h-36 overflow-y-auto">
+            {scimGroups.map((g) => (
+              <div key={g.id} className="py-1.5 font-mono text-[11px] flex justify-between gap-2">
+                <span className="truncate">{g.displayName} → {g.mapped_role}</span>
+                <span className="text-ink-muted shrink-0">{(g.members || []).length} users · {(g.project_ids || []).length} projects</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
     </AppShell>
   );
 }

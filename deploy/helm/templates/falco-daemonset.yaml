@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sentinel-ebpf-collector
+  labels:
+    app: sentinel-ebpf-collector
+spec:
+  selector:
+    matchLabels:
+      app: sentinel-ebpf-collector
+  template:
+    metadata:
+      labels:
+        app: sentinel-ebpf-collector
+    spec:
+      serviceAccountName: default
+      hostPID: true
+      containers:
+        - name: falco-ebpf-shipper
+          image: falcosecurity/falco-no-driver:0.39.0
+          securityContext:
+            privileged: true
+          env:
+            - name: NEXUS_API_URL
+              value: "http://{{ .Release.Name }}-api:8000/api/v1/runtime/ebpf/falco"
+            - name: TELEMETRY_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sentinel-nexus-secrets
+                  key: telemetry-token
+                  optional: true
+          args:
+            - /usr/bin/falco
+            - -o
+            - json_output=true
+            - -o
+            - http_output.enabled=true
+            - -o
+            - http_output.url=$(NEXUS_API_URL)
+          volumeMounts:
+            - name: proc-fs
+              mountPath: /host/proc
+              readOnly: true
+      volumes:
+        - name: proc-fs
+          hostPath:
+            path: /proc

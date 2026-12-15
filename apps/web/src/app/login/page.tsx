@@ -49,6 +49,58 @@ export default function LoginPage() {
     }
   };
 
+  const handlePasskeyLogin = async () => {
+    setError(null);
+    if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+      setError("WebAuthn Passkeys require HTTPS / localhost in a WebAuthn-capable browser.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const begin = await apiFetch<{
+        challenge_id: string;
+        publicKey: { challenge: string; rpId?: string; allowCredentials?: Array<{ type: PublicKeyCredentialType; id: string }> };
+      }>("/auth/passkeys/authenticate/begin", {
+        method: "POST",
+        body: JSON.stringify({ username: username.trim() || undefined }),
+      });
+      const dec = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+      const enc = (b: ArrayBuffer) =>
+        btoa(String.fromCharCode(...new Uint8Array(b)))
+          .replace(/\+/g, "-")
+          .replace(/\//g, "_")
+          .replace(/=+$/, "");
+      const assertion = (await navigator.credentials.get({
+        publicKey: {
+          ...begin.publicKey,
+          challenge: dec(begin.publicKey.challenge),
+          allowCredentials: (begin.publicKey.allowCredentials || []).map((c) => ({
+            type: "public-key",
+            id: dec(c.id),
+          })),
+        },
+      })) as PublicKeyCredential | null;
+      if (!assertion) return;
+      const resp = assertion.response as AuthenticatorAssertionResponse;
+      const done = await apiFetch<{ access_token: string }>("/auth/passkeys/authenticate/finish", {
+        method: "POST",
+        body: JSON.stringify({
+          challenge_id: begin.challenge_id,
+          credential_id: assertion.id,
+          signature_b64url: enc(resp.signature),
+          client_data_b64url: enc(resp.clientDataJSON),
+          authenticator_data_b64url: enc(resp.authenticatorData),
+        }),
+      });
+      setAuthToken(done.access_token);
+      router.push("/");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Passkey authentication failed");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleOidcLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -266,6 +318,16 @@ export default function LoginPage() {
           >
             {loading ? "Authenticating..." : bootstrapMode ? "Bootstrap & Sign In" : "Sign In"}
           </button>
+          {!bootstrapMode ? (
+            <button
+              type="button"
+              onClick={handlePasskeyLogin}
+              disabled={loading}
+              className="w-full rounded-md border border-border bg-paper py-2 text-xs font-medium text-ink hover:bg-surface-subtle disabled:opacity-60"
+            >
+              Sign In with Hardware Passkey (WebAuthn / FIDO2)
+            </button>
+          ) : null}
         </form>
         )}
 

@@ -16,9 +16,9 @@ from typing import Any, Dict, List, Optional
 
 import requests
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from fastapi import APIRouter, Depends, HTTPException, status
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 from nexus_api.deps import get_current_actor, get_store, require_action
@@ -719,3 +719,466 @@ def saml_sso_callback(req: SAMLCallbackRequest, store: SentinelDB = Depends(get_
         details={"issuer": issuer_val, "verified": verified},
     )
     return {"access_token": token, "token_type": "bearer", "saml_verified": verified, "user": {"id": user["id"], "username": user["username"], "role": user["role"]}}
+
+
+# ── WebAuthn / FIDO2 Hardware Passkeys & SCIM 2.0 Group Sync (Wave 6) ────
+_WEBAUTHN_CHALLENGES: Dict[str, Dict[str, Any]] = {}
+
+
+def _b64u_enc(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64u_dec(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode((text + pad).encode("ascii"))
+
+
+def _verify_webauthn_signature(public_key_pem: str, signed_payload: bytes, signature: bytes) -> bool:
+    pub = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
+    try:
+        if isinstance(pub, ec.EllipticCurvePublicKey):
+            pub.verify(signature, signed_payload, ec.ECDSA(hashes.SHA256()))
+            return True
+        if isinstance(pub, ed25519.Ed25519PublicKey):
+            pub.verify(signature, signed_payload)
+            return True
+        if isinstance(pub, rsa.RSAPublicKey):
+            pub.verify(signature, signed_payload, padding.PKCS1v15(), hashes.SHA256())
+            return True
+    except Exception:
+        return False
+    return False
+
+
+class PasskeyRegisterBeginRequest(BaseModel):
+    label: str = "Hardware Security Key"
+
+
+class PasskeyRegisterFinishRequest(BaseModel):
+    challenge_id: str
+    credential_id: str
+    label: str = "Hardware Security Key"
+    public_key_pem: Optional[str] = None
+    spki_b64url: Optional[str] = None
+    transports: List[str] = Field(default_factory=lambda: ["usb", "internal"])
+
+
+class PasskeyAuthBeginRequest(BaseModel):
+    username: Optional[str] = None
+
+
+class PasskeyAuthFinishRequest(BaseModel):
+    challenge_id: str
+    credential_id: str
+    signature_b64url: str
+    client_data_b64url: Optional[str] = None
+    authenticator_data_b64url: Optional[str] = None
+    sign_count: Optional[int] = None
+
+
+@router.get("/passkeys")
+def list_my_passkeys(
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> list[dict]:
+    return store.list_webauthn_credentials(user_id=actor.user_id, org_id=actor.org_id)
+
+
+@router.post("/passkeys/register/begin")
+def passkey_register_begin(
+    req: PasskeyRegisterBeginRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    cid = f"WCH-{secrets.token_hex(8)}"
+    challenge_b64u = _b64u_enc(secrets.token_bytes(32))
+    _WEBAUTHN_CHALLENGES[cid] = {
+        "kind": "register",
+        "challenge": challenge_b64u,
+        "user_id": actor.user_id,
+        "username": actor.username,
+        "expires_at": time.time() + 300,
+    }
+    return {
+        "challenge_id": cid,
+        "publicKey": {
+            "challenge": challenge_b64u,
+            "rp": {"name": "Sentinel Nexus AppSec", "id": os.getenv("WEBAUTHN_RP_ID", "localhost")},
+            "user": {
+                "id": _b64u_enc(actor.user_id.encode("utf-8")),
+                "name": actor.username,
+                "displayName": actor.username,
+            },
+            "pubKeyCredParams": [
+                {"type": "public-key", "alg": -7},
+                {"type": "public-key", "alg": -8},
+                {"type": "public-key", "alg": -257},
+            ],
+            "timeout": 60000,
+            "attestation": "none",
+        },
+        "label": req.label,
+    }
+
+
+@router.post("/passkeys/register/finish", status_code=status.HTTP_201_CREATED)
+def passkey_register_finish(
+    req: PasskeyRegisterFinishRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    ch = _WEBAUTHN_CHALLENGES.pop(req.challenge_id, None)
+    if not ch or ch.get("kind") != "register" or ch.get("user_id") != actor.user_id or time.time() > float(ch.get("expires_at", 0)):
+        raise HTTPException(status_code=400, detail="Invalid or expired WebAuthn registration challenge")
+
+    pem = (req.public_key_pem or "").strip()
+    if not pem and req.spki_b64url:
+        der = _b64u_dec(req.spki_b64url)
+        pub_obj = serialization.load_der_public_key(der)
+        pem = pub_obj.public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+    if not pem:
+        raise HTTPException(status_code=400, detail="Valid public_key_pem or spki_b64url required")
+    try:
+        serialization.load_pem_public_key(pem.encode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid passkey public key: {exc}")
+
+    created = store.create_webauthn_credential(
+        user_id=actor.user_id,
+        org_id=actor.org_id,
+        credential_id=req.credential_id.strip(),
+        label=req.label,
+        public_key_pem=pem,
+        transports=req.transports,
+    )
+    store.append_audit_log(
+        event_type="auth.passkey_registered",
+        user=actor.username,
+        user_id=actor.user_id,
+        org_id=actor.org_id,
+        details={"passkey_id": created["id"], "label": created["label"]},
+    )
+    return created
+
+
+@router.post("/passkeys/authenticate/begin")
+def passkey_auth_begin(
+    req: PasskeyAuthBeginRequest,
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    cid = f"WCH-{secrets.token_hex(8)}"
+    challenge_b64u = _b64u_enc(secrets.token_bytes(32))
+    allow_creds: list[dict] = []
+    target_uid = None
+    if req.username:
+        u = store.get_user_by_username(req.username.strip())
+        if u:
+            target_uid = u["id"]
+            allow_creds = [
+                {"type": "public-key", "id": c["credential_id"], "transports": c.get("transports") or ["usb", "internal"]}
+                for c in store.list_webauthn_credentials(user_id=u["id"])
+            ]
+    _WEBAUTHN_CHALLENGES[cid] = {
+        "kind": "auth",
+        "challenge": challenge_b64u,
+        "user_id": target_uid,
+        "expires_at": time.time() + 300,
+    }
+    return {
+        "challenge_id": cid,
+        "publicKey": {
+            "challenge": challenge_b64u,
+            "rpId": os.getenv("WEBAUTHN_RP_ID", "localhost"),
+            "allowCredentials": allow_creds,
+            "timeout": 60000,
+            "userVerification": "preferred",
+        },
+    }
+
+
+@router.post("/passkeys/authenticate/finish")
+def passkey_auth_finish(
+    req: PasskeyAuthFinishRequest,
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    ch = _WEBAUTHN_CHALLENGES.pop(req.challenge_id, None)
+    if not ch or ch.get("kind") != "auth" or time.time() > float(ch.get("expires_at", 0)):
+        raise HTTPException(status_code=400, detail="Invalid or expired WebAuthn assertion challenge")
+
+    cred = store.get_webauthn_credential(req.credential_id.strip())
+    if not cred:
+        raise HTTPException(status_code=401, detail="Unknown passkey credential_id")
+
+    sig = _b64u_dec(req.signature_b64url.strip())
+    if req.authenticator_data_b64url and req.client_data_b64url:
+        auth_data = _b64u_dec(req.authenticator_data_b64url.strip())
+        client_bytes = _b64u_dec(req.client_data_b64url.strip())
+        try:
+            cdata = json.loads(client_bytes.decode("utf-8"))
+        except Exception:
+            raise HTTPException(status_code=400, detail="Malformed clientDataJSON")
+        if cdata.get("challenge") != ch["challenge"]:
+            raise HTTPException(status_code=401, detail="WebAuthn challenge mismatch in clientDataJSON")
+        signed_payload = auth_data + hashlib.sha256(client_bytes).digest()
+        extracted_cnt = struct.unpack(">I", auth_data[33:37])[0] if len(auth_data) >= 37 else (req.sign_count or 0)
+    else:
+        signed_payload = ch["challenge"].encode("utf-8")
+        extracted_cnt = int(req.sign_count or 0)
+
+    if not _verify_webauthn_signature(cred["public_key_pem"], signed_payload, sig):
+        raise HTTPException(status_code=401, detail="WebAuthn hardware passkey signature invalid")
+
+    prev_cnt = int(cred.get("sign_count") or 0)
+    if prev_cnt > 0 and extracted_cnt <= prev_cnt:
+        raise HTTPException(status_code=401, detail="Cloned passkey detected (signCount regression)")
+    if extracted_cnt > prev_cnt:
+        store.update_webauthn_sign_count(cred["credential_id"], extracted_cnt)
+
+    user = next((u for u in store.list_users() if u["id"] == cred["user_id"]), None)
+    if not user:
+        raise HTTPException(status_code=401, detail="Passkey owner not found")
+    token = create_access_token(user)
+    store.append_audit_log(
+        event_type="auth.passkey_login",
+        user=user["username"],
+        user_id=user["id"],
+        org_id=user.get("org_id") or "org_default",
+        details={"passkey_id": cred["id"], "sign_count": extracted_cnt},
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "passkey_verified": True,
+        "user": {"id": user["id"], "username": user["username"], "role": user["role"]},
+    }
+
+
+@router.delete("/passkeys/{cred_id}")
+def delete_my_passkey(
+    cred_id: str,
+    actor: ActorContext = Depends(get_current_actor),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    uid_filter = None if actor.normalized_role == "admin" else actor.user_id
+    if not store.delete_webauthn_credential(cred_id, user_id=uid_filter, org_id=actor.org_id):
+        raise HTTPException(status_code=404, detail="Passkey not found")
+    return {"deleted": True, "passkey_id": cred_id}
+
+
+def _require_scim_or_admin(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+    x_scim_token: str = Header(default=""),
+    store: SentinelDB = Depends(get_store),
+) -> ActorContext:
+    scim_secret = os.getenv("SCIM_BEARER_TOKEN", "").strip()
+    bearer_tok = authorization.split(" ", 1)[1].strip() if authorization.startswith("Bearer ") else ""
+    if scim_secret and (
+        (x_scim_token and hmac.compare_digest(x_scim_token.strip(), scim_secret))
+        or (bearer_tok and hmac.compare_digest(bearer_tok, scim_secret))
+    ):
+        return ActorContext(user_id="scim-idp", username="scim-sync", email="scim@nexus.local", role="admin", org_id="org_default")
+
+    raw_tok = x_api_key.strip() if x_api_key.startswith("nxp_") else bearer_tok
+    if raw_tok.startswith("nxp_"):
+        rec = store.authenticate_api_token(raw_tok)
+        if rec and rec["role"].lower() == "admin":
+            return ActorContext(user_id=rec["user_id"], username=rec["username"], email=rec["email"], role="admin", org_id=rec["org_id"])
+    elif raw_tok:
+        from nexus_api.security import decode_and_verify_token
+        try:
+            claims = decode_and_verify_token(raw_tok)
+            if str(claims.get("role") or "").lower() == "admin":
+                return ActorContext(
+                    user_id=str(claims.get("sub") or "admin"),
+                    username=str(claims.get("username") or "admin"),
+                    email=str(claims.get("email") or ""),
+                    role="admin",
+                    org_id=str(claims.get("org_id") or "org_default"),
+                )
+        except Exception:
+            pass
+    raise HTTPException(status_code=403, detail="SCIM 2.0 provisioning requires admin or valid SCIM_BEARER_TOKEN")
+
+
+class SCIMUserCreateRequest(BaseModel):
+    userName: str
+    emails: List[Dict[str, Any]] = Field(default_factory=list)
+    active: bool = True
+    role: Optional[str] = "developer"
+    externalId: Optional[str] = None
+
+
+class SCIMGroupSyncRequest(BaseModel):
+    displayName: str
+    externalId: Optional[str] = None
+    mappedRole: str = "developer"
+    projectIds: List[str] = Field(default_factory=list)
+    members: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+@router.get("/scim/v2/Users")
+def scim_list_users(
+    actor: ActorContext = Depends(_require_scim_or_admin),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    users = [u for u in store.list_users() if (u.get("org_id") or "org_default") == actor.org_id]
+    resources = [
+        {
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "id": u["id"],
+            "userName": u["username"],
+            "emails": [{"value": u["email"], "primary": True}],
+            "active": True,
+            "role": u["role"],
+        }
+        for u in users
+    ]
+    return {"schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], "totalResults": len(resources), "Resources": resources}
+
+
+@router.post("/scim/v2/Users", status_code=status.HTTP_201_CREATED)
+def scim_create_user(
+    req: SCIMUserCreateRequest,
+    actor: ActorContext = Depends(_require_scim_or_admin),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    email = next((str(e.get("value") or "") for e in req.emails if isinstance(e, dict) and e.get("value")), "")
+    if not email:
+        email = req.userName if "@" in req.userName else f"{req.userName}@scim.local"
+    uname = req.userName.split("@", 1)[0]
+    target_role = req.role if req.role in {"admin", "secops", "developer", "auditor"} else "developer"
+    existing = store.get_user_by_email(email) or store.get_user_by_username(uname)
+    if existing:
+        user = store.update_user(existing["id"], role=target_role, email=email) or existing
+    else:
+        user = store.create_user(
+            username=uname,
+            email=email,
+            password=secrets.token_urlsafe(24),
+            role=target_role,
+            org_id=actor.org_id,
+        )
+    return {
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "id": user["id"],
+        "userName": user["username"],
+        "emails": [{"value": user["email"], "primary": True}],
+        "active": req.active,
+        "role": user["role"],
+    }
+
+
+def _apply_scim_group_rbac(
+    store: SentinelDB,
+    *,
+    org_id: str,
+    display_name: str,
+    external_id: Optional[str],
+    mapped_role: str,
+    project_ids: List[str],
+    members: List[Dict[str, Any]],
+    actor_name: str,
+    group_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    role = mapped_role.strip().lower()
+    if role not in {"admin", "secops", "developer", "auditor"}:
+        role = "secops" if "sec" in display_name.lower() else "developer"
+
+    synced_users: list[dict] = []
+    for m in members:
+        val = str(m.get("value") or m.get("email") or m.get("userName") or m.get("display") or "").strip()
+        if not val:
+            continue
+        email = val if "@" in val else str(m.get("email") or f"{val}@scim.local")
+        uname = val.split("@", 1)[0]
+        user = (
+            next((u for u in store.list_users() if u["id"] == val), None)
+            or store.get_user_by_email(email)
+            or store.get_user_by_username(uname)
+        )
+        if not user:
+            user = store.create_user(
+                username=uname,
+                email=email,
+                password=secrets.token_urlsafe(24),
+                role=role,
+                org_id=org_id,
+            )
+        else:
+            user = store.update_user(user["id"], role=role) or user
+        for pid in project_ids:
+            store.assign_user_to_project(pid, user["id"], role="member")
+        synced_users.append({"id": user["id"], "username": user["username"], "email": user["email"], "role": role})
+
+    saved = store.upsert_scim_group(
+        group_id=group_id,
+        org_id=org_id,
+        external_id=external_id,
+        display_name=display_name,
+        mapped_role=role,
+        project_ids=project_ids,
+        members=synced_users,
+    )
+    store.append_audit_log(
+        event_type="auth.scim_group_synced",
+        user=actor_name,
+        org_id=org_id,
+        details={"group_id": saved["id"], "display_name": display_name, "mapped_role": role, "members_synced": len(synced_users), "projects": len(project_ids)},
+    )
+    return saved
+
+
+@router.get("/scim/v2/Groups")
+def scim_list_groups(
+    actor: ActorContext = Depends(_require_scim_or_admin),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    groups = store.list_scim_groups(org_id=actor.org_id)
+    return {
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
+        "totalResults": len(groups),
+        "Resources": groups,
+    }
+
+
+@router.post("/scim/v2/Groups", status_code=status.HTTP_201_CREATED)
+def scim_create_group(
+    req: SCIMGroupSyncRequest,
+    actor: ActorContext = Depends(_require_scim_or_admin),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    return _apply_scim_group_rbac(
+        store,
+        org_id=actor.org_id,
+        display_name=req.displayName,
+        external_id=req.externalId,
+        mapped_role=req.mappedRole,
+        project_ids=req.projectIds,
+        members=req.members,
+        actor_name=actor.username,
+    )
+
+
+@router.put("/scim/v2/Groups/{group_id}")
+def scim_update_group(
+    group_id: str,
+    req: SCIMGroupSyncRequest,
+    actor: ActorContext = Depends(_require_scim_or_admin),
+    store: SentinelDB = Depends(get_store),
+) -> dict:
+    return _apply_scim_group_rbac(
+        store,
+        org_id=actor.org_id,
+        group_id=group_id,
+        display_name=req.displayName,
+        external_id=req.externalId,
+        mapped_role=req.mappedRole,
+        project_ids=req.projectIds,
+        members=req.members,
+        actor_name=actor.username,
+    )

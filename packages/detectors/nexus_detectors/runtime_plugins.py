@@ -123,6 +123,164 @@ class DASTEngine:
             return cls.audit_openapi_spec(target_url, spec_data=openapi_spec, timeout=timeout)
         return cls.audit_url(target_url, timeout=timeout)
 
+    @classmethod
+    def replay_har_authenticated(
+        cls,
+        har_data: Dict[str, Any],
+        *,
+        auth_headers: Optional[Dict[str, str]] = None,
+        test_secondary_headers: Optional[Dict[str, str]] = None,
+        execute_live: bool = False,
+    ) -> Dict[str, Any]:
+        """Audit authenticated HAR traffic for BOLA/IDOR, BFLA, CSRF, unsafe cookies & cross-origin exposure."""
+        entries = ((har_data or {}).get("log") or {}).get("entries") or []
+        findings: List[Dict[str, Any]] = []
+        audited_requests: List[Dict[str, Any]] = []
+
+        for entry in entries[:40]:
+            req = entry.get("request") or {}
+            resp = entry.get("response") or {}
+            method = str(req.get("method") or "GET").upper()
+            url = str(req.get("url") or "")
+            parsed = urllib.parse.urlparse(url)
+            path = parsed.path or "/"
+            status_code = int(resp.get("status") or 0)
+
+            req_hdrs = {str(h.get("name") or "").lower(): str(h.get("value") or "") for h in (req.get("headers") or []) if isinstance(h, dict)}
+            resp_hdrs = {str(h.get("name") or "").lower(): str(h.get("value") or "") for h in (resp.get("headers") or []) if isinstance(h, dict)}
+            has_auth = bool(req_hdrs.get("authorization") or req_hdrs.get("cookie") or auth_headers)
+
+            # 1. BOLA / IDOR pattern detection (+ optional live secondary-role HTTP replay)
+            has_object_ref = bool(re.search(r"/(?:\d+|[0-9a-f]{8,})(?:/|$)", path.lower()) or re.search(r"(?:user_id|account_id|order_id|tenant_id)=", (parsed.query or "").lower()))
+            secondary_status = None
+            if execute_live and has_object_ref and url.startswith(("http://", "https://")) and test_secondary_headers is not None:
+                try:
+                    from nexus_integrations.webhooks import validate_webhook_url
+
+                    validate_webhook_url(url)
+                    r2 = requests.request(method, url, headers=test_secondary_headers, timeout=4.0)
+                    secondary_status = r2.status_code
+                except Exception:
+                    secondary_status = None
+
+            if has_object_ref and ((secondary_status is not None and 200 <= secondary_status < 300) or (test_secondary_headers and status_code == 200 and "authorization" not in str(test_secondary_headers).lower())):
+                findings.append({
+                    "id": f"DAST-BOLA-{len(findings)+1:03d}",
+                    "title": f"Broken Object-Level Authorization (BOLA/IDOR) on {method} {path}",
+                    "type": "dast",
+                    "severity": "CRITICAL",
+                    "cwe_id": "CWE-639",
+                    "description": f"Object-scoped endpoint `{method} {path}` accessible without owner isolation check.",
+                    "remediation": "Enforce record ownership / tenant RLS verification against authenticated subject ID.",
+                    "evidence": f"secondary_status={secondary_status or 'unauthenticated_replay_match'}",
+                })
+
+            # 2. BFLA privileged endpoint check
+            if any(k in path.lower() for k in ("/admin", "/users", "/roles", "/billing")) and (not has_auth) and status_code in {0, 200}:
+                findings.append({
+                    "id": f"DAST-BFLA-{len(findings)+1:03d}",
+                    "title": f"Unauthenticated Privileged Route Replayed ({method} {path})",
+                    "type": "dast",
+                    "severity": "HIGH",
+                    "cwe_id": "CWE-862",
+                    "description": "Privileged administrative operation accepted without authentication headers.",
+                    "remediation": "Enforce RBAC middleware and bearer JWT verification before route dispatch.",
+                })
+
+            # 3. Cookie / CSRF / CORS checks on captured trace
+            set_cookie = resp_hdrs.get("set-cookie", "")
+            if set_cookie and ("httponly" not in set_cookie.lower() or "samesite" not in set_cookie.lower()):
+                findings.append({
+                    "id": f"DAST-COOKIE-{len(findings)+1:03d}",
+                    "title": f"Session Cookie Missing HttpOnly/SameSite Flags on {path}",
+                    "type": "dast",
+                    "severity": "MEDIUM",
+                    "cwe_id": "CWE-614",
+                    "description": "Response Set-Cookie omits HttpOnly and/or SameSite security attributes.",
+                    "remediation": "Set `HttpOnly; Secure; SameSite=Strict` on session cookies.",
+                })
+            if method in {"POST", "PUT", "DELETE", "PATCH"} and req_hdrs.get("cookie") and not any(k in req_hdrs for k in ("x-csrf-token", "x-xsrf-token", "authorization")):
+                findings.append({
+                    "id": f"DAST-CSRF-{len(findings)+1:03d}",
+                    "title": f"Cookie-Authenticated Mutation Without CSRF Token ({method} {path})",
+                    "type": "dast",
+                    "severity": "HIGH",
+                    "cwe_id": "CWE-352",
+                    "description": "Cookie-authenticated state mutation lacks anti-CSRF token or bearer authorization.",
+                    "remediation": "Require anti-CSRF token headers and SameSite=Strict cookies.",
+                })
+
+            audited_requests.append({"method": method, "path": path, "status": status_code, "secondary_replay_status": secondary_status})
+
+        score = max(0, 100 - sum(30 if f["severity"] == "CRITICAL" else 20 if f["severity"] == "HIGH" else 10 for f in findings))
+        return {
+            "engine": "har-authenticated-replay",
+            "requests_replayed": len(audited_requests),
+            "audited_requests": audited_requests,
+            "findings_count": len(findings),
+            "findings": findings,
+            "score": score,
+        }
+
+    @classmethod
+    def run_browser_dom_probe(cls, target_url: str = "", *, inline_html: Optional[str] = None) -> Dict[str, Any]:
+        """Inspect rendered DOM/HTML (via optional Playwright headless browser or static DOM sink pass) for DOM XSS & clickjacking."""
+        html = inline_html or ""
+        mode = "dom-html-analyzer"
+        playwright_used = False
+
+        if not html and target_url:
+            if target_url.startswith(("http://", "https://")):
+                from nexus_integrations.webhooks import validate_webhook_url
+                validate_webhook_url(target_url)
+                if __import__("os").getenv("NEXUS_PLAYWRIGHT_DAST", "false").lower() == "true":
+                    try:
+                        from playwright.sync_api import sync_playwright  # type: ignore
+
+                        with sync_playwright() as pw:
+                            browser = pw.chromium.launch(headless=True)
+                            page = browser.new_page()
+                            page.goto(target_url, wait_until="domcontentloaded", timeout=10000)
+                            html = page.content()
+                            browser.close()
+                        mode = "playwright-chromium-dom"
+                        playwright_used = True
+                    except Exception:
+                        pass
+                if not html:
+                    try:
+                        html = requests.get(target_url, timeout=5.0).text
+                    except Exception as exc:
+                        return {"target_url": target_url, "engine": mode, "error": str(exc), "findings": []}
+
+        findings: List[Dict[str, Any]] = []
+        sink_patterns = [
+            (r"(?i)\.(?:innerHTML|outerHTML)\s*=.*(?:location\.|document\.URL|searchParams|eval\()", "DAST-DOMXSS-01", "DOM XSS Sink via innerHTML", "CRITICAL", "CWE-79"),
+            (r"(?i)document\.write\s*\(.*(?:location\.|window\.name|decodeURIComponent)", "DAST-DOMXSS-02", "Unsafe document.write Tainted Sink", "HIGH", "CWE-79"),
+            (r"(?i)dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:", "DAST-DOMXSS-03", "Unescaped React dangerouslySetInnerHTML", "HIGH", "CWE-79"),
+            (r"(?i)(?:window\.)?location(?:\.href)?\s*=\s*(?:new\s+URLSearchParams|location\.search|params\.get)", "DAST-REDIR-01", "Client-Side Open Redirect Sink", "MEDIUM", "CWE-601"),
+        ]
+        for pat, fid, title, sev, cwe in sink_patterns:
+            m = re.search(pat, html or "")
+            if m:
+                findings.append({
+                    "id": fid,
+                    "title": title,
+                    "type": "dast",
+                    "severity": sev,
+                    "cwe_id": cwe,
+                    "evidence": m.group(0)[:180],
+                    "remediation": "Use safe DOM textContent APIs, DOMPurify sanitization, and strict URL origin validation.",
+                })
+
+        return {
+            "target_url": target_url or "inline-html",
+            "engine": mode,
+            "playwright_active": playwright_used,
+            "findings_count": len(findings),
+            "findings": findings,
+        }
+
 
 class RASPEngine:
     SIGNATURES = {
@@ -220,6 +378,77 @@ class RASPEngine:
                     self.incidents.insert(0, inc)
                     return {"verdict": inc["action"], "blocked": self.mode == "BLOCK", "incident": inc}
         return {"verdict": "SAFE", "blocked": False}
+
+    def ingest_falco_ebpf_events(
+        self,
+        events: List[Dict[str, Any]],
+        *,
+        default_project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Parse Falco / Tetragon eBPF Kubernetes telemetry into runtime reachability & alerts."""
+        by_project: Dict[str, Dict[str, set[str]]] = {}
+        alerts_recorded: List[Dict[str, Any]] = []
+
+        for evt in events:
+            if not isinstance(evt, dict):
+                continue
+            fields = evt.get("output_fields") if isinstance(evt.get("output_fields"), dict) else evt
+            pid = str(
+                fields.get("k8s.pod.label.nexus.sentinel/project-id")
+                or evt.get("project_id")
+                or default_project_id
+                or "default"
+            )
+            bucket = by_project.setdefault(pid, {"endpoints": set(), "packages": set()})
+
+            cmdline = str(fields.get("proc.cmdline") or evt.get("cmdline") or "")
+            fd_name = str(fields.get("fd.name") or evt.get("file") or "")
+            rule_name = str(evt.get("rule") or fields.get("rule") or "eBPF syscall telemetry")
+            sev = str(evt.get("priority") or evt.get("severity") or "Notice").upper()
+
+            for m in re.findall(r"(?:/lib/python[^/]+/site-packages/|/node_modules/)([A-Za-z0-9_.\-]+)", fd_name):
+                bucket["packages"].add(m.lower())
+            for pkg in evt.get("loaded_packages") or []:
+                bucket["packages"].add(str(pkg).lower())
+            for token in cmdline.split():
+                if token.startswith("/") and len(token) > 2:
+                    bucket["endpoints"].add(token.lower())
+
+            if sev in {"CRITICAL", "ERROR", "WARNING", "ALERT", "HIGH"} or any(
+                k in rule_name.lower() for k in ("shell", "spawn", "outbound", "sensitive", "ptrace", "escape")
+            ):
+                inc = {
+                    "incident_id": f"EBPF-{uuid.uuid4().hex[:8].upper()}",
+                    "simulated": False,
+                    "timestamp": str(evt.get("time") or datetime.datetime.now(datetime.timezone.utc).isoformat()),
+                    "vector": rule_name,
+                    "payload": cmdline[:240] or fd_name[:240],
+                    "endpoint": f"{fields.get('k8s.ns.name', 'default')}/{fields.get('k8s.pod.name', 'pod')}",
+                    "attacker_ip": str(fields.get("fd.rip") or "cluster-pod"),
+                    "signature_id": "FALCO-EBPF",
+                    "severity": "CRITICAL" if sev in {"CRITICAL", "ALERT"} else "HIGH",
+                    "action": "ALERTED",
+                    "status_code": 0,
+                }
+                self.incidents.insert(0, inc)
+                alerts_recorded.append(inc)
+
+        updated_projects = []
+        for pid, vals in by_project.items():
+            updated_projects.append(
+                self.ingest_otel_ebpf_telemetry(
+                    project_id=pid,
+                    invoked_endpoints=sorted(vals["endpoints"]),
+                    loaded_packages=sorted(vals["packages"]),
+                    source="falco-ebpf",
+                )
+            )
+        return {
+            "events_processed": len(events),
+            "projects_updated": updated_projects,
+            "runtime_alerts": len(alerts_recorded),
+            "alerts": alerts_recorded[:10],
+        }
 
     def get_telemetry(self) -> Dict[str, Any]:
         return {

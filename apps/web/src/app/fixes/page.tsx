@@ -15,8 +15,12 @@ export default function FixesWorkbenchPage() {
   const [verifyRes, setVerifyRes] = useState<{ passed?: boolean; details?: string; finding_eliminated?: boolean } | null>(null);
   const [batchMsg, setBatchMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [campaigns, setCampaigns] = useState<Array<{ id: string; name: string; total_targets: number; patched_count: number; pr_count: number; created_at: string; results?: Array<{ project_name: string; verified_count: number; pr?: { pr_url?: string } }> }>>([]);
+  const [campName, setCampName] = useState("Q4 CWE/KEV Remediation Sprint");
+  const [campCwe, setCampCwe] = useState("");
+  const [campKevOnly, setCampKevOnly] = useState(false);
 
-  useEffect(() => {
+  const loadFixData = () => {
     const pid = window.localStorage.getItem("nexus_project_id") || "";
     const q = pid ? `/findings?project_id=${pid}&limit=100` : "/findings?limit=100";
     apiFetch<{ items: FindingItem[] }>(q)
@@ -26,6 +30,13 @@ export default function FixesWorkbenchPage() {
         if (open.length) setSelected(open[0]);
       })
       .catch(() => {});
+    apiFetch<{ items: Array<{ id: string; name: string; total_targets: number; patched_count: number; pr_count: number; created_at: string; results?: Array<{ project_name: string; verified_count: number; pr?: { pr_url?: string } }> }> }>("/findings/campaigns")
+      .then((c) => setCampaigns(c.items || []))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadFixData();
   }, []);
 
   const synthesize = async () => {
@@ -82,6 +93,27 @@ export default function FixesWorkbenchPage() {
       setBatchMsg(`Batch PR bundled ${res.verified_finding_ids.length} verified fix(es); skipped ${res.skipped.length}.`);
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : "Batch PR failed");
+    }
+  };
+
+  const launchCampaign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrMsg(null);
+    setBatchMsg(null);
+    try {
+      const res = await apiFetch<{ name: string; total_targets: number; patched_count: number; pr_count: number }>("/findings/campaigns", {
+        method: "POST",
+        body: JSON.stringify({
+          name: campName,
+          cwe_id: campCwe.trim() || undefined,
+          only_kev: campKevOnly,
+          workspace_path: wsPath || undefined,
+        }),
+      });
+      setBatchMsg(`Campaign '${res.name}' verified ${res.patched_count}/${res.total_targets} findings across ${res.pr_count} repo PR(s).`);
+      loadFixData();
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : "Campaign launch failed (SecOps/Admin required)");
     }
   };
 
@@ -193,6 +225,43 @@ export default function FixesWorkbenchPage() {
           ) : (
             <div className="py-12 text-center text-xs text-ink-muted">No open remediations found.</div>
           )}
+        </div>
+      </div>
+
+      {/* Wave 6: Cross-Repo Remediation Campaign Orchestrator */}
+      <div className="mt-6 rounded-card border border-border bg-surface p-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Cross-Repo Remediation Campaign Orchestrator ({campaigns.length})</h2>
+            <p className="text-ink-muted">Batch verified fixes &amp; PR sets across every repository matching a shared CWE or CISA KEV.</p>
+          </div>
+        </div>
+        <form onSubmit={launchCampaign} className="flex flex-wrap items-center gap-2">
+          <input value={campName} onChange={(e) => setCampName(e.target.value)} required placeholder="Campaign name" className="flex-1 min-w-[180px] rounded border border-border bg-paper px-2.5 py-1.5" />
+          <input value={campCwe} onChange={(e) => setCampCwe(e.target.value)} placeholder="Target CWE (e.g. CWE-89)" className="w-40 rounded border border-border bg-paper px-2.5 py-1.5 font-mono" />
+          <label className="inline-flex items-center gap-1.5">
+            <input type="checkbox" checked={campKevOnly} onChange={(e) => setCampKevOnly(e.target.checked)} className="accent-primary" />
+            <span>CISA KEV only</span>
+          </label>
+          <button type="submit" className="px-3.5 py-1.5 rounded bg-primary text-primary-ink font-medium">
+            Launch Cross-Repo Campaign
+          </button>
+        </form>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {campaigns.map((cmp) => {
+            const pct = cmp.total_targets > 0 ? Math.round((cmp.patched_count / cmp.total_targets) * 100) : 100;
+            return (
+              <div key={cmp.id} className="rounded border border-border bg-paper p-3 space-y-1.5">
+                <div className="flex items-center justify-between font-semibold">
+                  <span>{cmp.name}</span>
+                  <span className="font-mono text-primary">{cmp.patched_count}/{cmp.total_targets} fixed ({pct}%) · {cmp.pr_count} PR(s)</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-surface-subtle overflow-hidden">
+                  <div className="h-full bg-primary" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
     </AppShell>

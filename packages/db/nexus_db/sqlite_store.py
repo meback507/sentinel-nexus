@@ -527,6 +527,44 @@ class SentinelDB:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_waivers_project ON policy_waivers(project_id);
+
+                CREATE TABLE IF NOT EXISTS webauthn_credentials (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    org_id TEXT DEFAULT 'org_default',
+                    credential_id TEXT UNIQUE NOT NULL,
+                    label TEXT NOT NULL,
+                    public_key_pem TEXT NOT NULL,
+                    sign_count INTEGER DEFAULT 0,
+                    transports TEXT DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS scim_groups (
+                    id TEXT PRIMARY KEY,
+                    org_id TEXT DEFAULT 'org_default',
+                    external_id TEXT,
+                    display_name TEXT NOT NULL,
+                    mapped_role TEXT DEFAULT 'developer',
+                    project_ids_json TEXT DEFAULT '[]',
+                    members_json TEXT DEFAULT '[]',
+                    synced_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS remediation_campaigns (
+                    id TEXT PRIMARY KEY,
+                    org_id TEXT DEFAULT 'org_default',
+                    name TEXT NOT NULL,
+                    target_selector TEXT NOT NULL,
+                    status TEXT DEFAULT 'completed',
+                    created_by TEXT NOT NULL,
+                    total_targets INTEGER DEFAULT 0,
+                    patched_count INTEGER DEFAULT 0,
+                    pr_count INTEGER DEFAULT 0,
+                    results_json TEXT DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             self._migrate_existing_columns(conn)
@@ -1009,6 +1047,202 @@ class SentinelDB:
                 (now, waiver_id, org_id),
             )
             return cur.rowcount > 0
+
+    def create_webauthn_credential(
+        self,
+        *,
+        user_id: str,
+        credential_id: str,
+        label: str,
+        public_key_pem: str,
+        org_id: str = "org_default",
+        sign_count: int = 0,
+        transports: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        cid = f"PK-{uuid.uuid4().hex[:10].upper()}"
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        tr_json = json.dumps(list(transports or ["internal", "usb"]))
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO webauthn_credentials (
+                    id, user_id, org_id, credential_id, label, public_key_pem, sign_count, transports, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (cid, user_id, org_id, credential_id, label.strip() or "Hardware Passkey", public_key_pem, int(sign_count), tr_json, now),
+            )
+        return {
+            "id": cid,
+            "user_id": user_id,
+            "org_id": org_id,
+            "credential_id": credential_id,
+            "label": label.strip() or "Hardware Passkey",
+            "sign_count": int(sign_count),
+            "transports": json.loads(tr_json),
+            "created_at": now,
+        }
+
+    def list_webauthn_credentials(self, *, user_id: Optional[str] = None, org_id: str = "org_default") -> List[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            if user_id:
+                rows = conn.execute(
+                    "SELECT id, user_id, org_id, credential_id, label, sign_count, transports, created_at, last_used_at "
+                    "FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, user_id, org_id, credential_id, label, sign_count, transports, created_at, last_used_at "
+                    "FROM webauthn_credentials WHERE org_id = ? ORDER BY created_at DESC",
+                    (org_id,),
+                ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["transports"] = _json_loads_safe(d.get("transports"), [])
+            out.append(d)
+        return out
+
+    def get_webauthn_credential(self, credential_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM webauthn_credentials WHERE credential_id = ? OR id = ?",
+                (credential_id, credential_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_webauthn_sign_count(self, credential_id: str, new_count: int) -> None:
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute(
+                "UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE credential_id = ?",
+                (int(new_count), now, credential_id),
+            )
+
+    def delete_webauthn_credential(self, cred_id: str, *, user_id: Optional[str] = None, org_id: str = "org_default") -> bool:
+        with self._get_conn() as conn:
+            if user_id:
+                cur = conn.execute(
+                    "DELETE FROM webauthn_credentials WHERE (id = ? OR credential_id = ?) AND user_id = ?",
+                    (cred_id, cred_id, user_id),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM webauthn_credentials WHERE (id = ? OR credential_id = ?) AND org_id = ?",
+                    (cred_id, cred_id, org_id),
+                )
+            return cur.rowcount > 0
+
+    def upsert_scim_group(
+        self,
+        *,
+        display_name: str,
+        mapped_role: str = "developer",
+        project_ids: Optional[List[str]] = None,
+        members: Optional[List[Dict[str, Any]]] = None,
+        external_id: Optional[str] = None,
+        group_id: Optional[str] = None,
+        org_id: str = "org_default",
+    ) -> Dict[str, Any]:
+        gid = group_id or f"SCIM-{uuid.uuid4().hex[:10].upper()}"
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        pids_json = json.dumps(list(project_ids or []))
+        mem_json = json.dumps(list(members or []))
+        with self._get_conn() as conn:
+            existing = conn.execute(
+                "SELECT id FROM scim_groups WHERE id = ? OR (org_id = ? AND LOWER(display_name) = LOWER(?))",
+                (gid, org_id, display_name),
+            ).fetchone()
+            if existing:
+                gid = existing["id"]
+                conn.execute(
+                    """
+                    UPDATE scim_groups
+                    SET external_id = ?, display_name = ?, mapped_role = ?, project_ids_json = ?, members_json = ?, synced_at = ?
+                    WHERE id = ?
+                    """,
+                    (external_id, display_name, mapped_role, pids_json, mem_json, now, gid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO scim_groups (id, org_id, external_id, display_name, mapped_role, project_ids_json, members_json, synced_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (gid, org_id, external_id, display_name, mapped_role, pids_json, mem_json, now),
+                )
+        return {
+            "id": gid,
+            "org_id": org_id,
+            "external_id": external_id,
+            "displayName": display_name,
+            "display_name": display_name,
+            "mapped_role": mapped_role,
+            "project_ids": list(project_ids or []),
+            "members": list(members or []),
+            "synced_at": now,
+        }
+
+    def list_scim_groups(self, *, org_id: str = "org_default") -> List[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT * FROM scim_groups WHERE org_id = ? ORDER BY synced_at DESC", (org_id,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["displayName"] = d["display_name"]
+            d["project_ids"] = _json_loads_safe(d.get("project_ids_json"), [])
+            d["members"] = _json_loads_safe(d.get("members_json"), [])
+            out.append(d)
+        return out
+
+    def create_remediation_campaign(
+        self,
+        *,
+        name: str,
+        target_selector: Dict[str, Any],
+        created_by: str,
+        total_targets: int,
+        patched_count: int,
+        pr_count: int,
+        results: List[Dict[str, Any]],
+        org_id: str = "org_default",
+    ) -> Dict[str, Any]:
+        cid = f"CMP-{uuid.uuid4().hex[:10].upper()}"
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO remediation_campaigns (
+                    id, org_id, name, target_selector, status, created_by,
+                    total_targets, patched_count, pr_count, results_json, created_at
+                ) VALUES (?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?)
+                """,
+                (cid, org_id, name, json.dumps(target_selector), created_by, total_targets, patched_count, pr_count, json.dumps(results), now),
+            )
+        return {
+            "id": cid,
+            "org_id": org_id,
+            "name": name,
+            "target_selector": target_selector,
+            "status": "completed",
+            "created_by": created_by,
+            "total_targets": total_targets,
+            "patched_count": patched_count,
+            "pr_count": pr_count,
+            "results": results,
+            "created_at": now,
+        }
+
+    def list_remediation_campaigns(self, *, org_id: str = "org_default") -> List[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT * FROM remediation_campaigns WHERE org_id = ? ORDER BY created_at DESC", (org_id,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["target_selector"] = _json_loads_safe(d.get("target_selector"), {})
+            d["results"] = _json_loads_safe(d.get("results_json"), [])
+            out.append(d)
+        return out
 
     def assign_user_to_project(self, project_id: str, user_id: str, role: Optional[str] = "member") -> bool:
         now = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -1572,11 +1806,11 @@ class SentinelDB:
                 """
                 INSERT INTO findings (
                     id, scan_id, project_id, type, detector_id, title, description, remediation,
-                    severity, cwe_id, cve_id, language, file_path, line_start, line_end,
-                    code_snippet, cvss_score, epss_score, composite_risk_score, quadrant,
-                    urgency, sla_days, standards, status, author_name, author_email,
-                    first_seen, last_seen, fingerprint, rule_id
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    severity, cwe_id, cve_id, language, package_name, installed_version, fixed_version,
+                    license, file_path, line_start, line_end, code_snippet, cvss_score, epss_score,
+                    composite_risk_score, quadrant, urgency, sla_days, standards, status, author_name,
+                    author_email, first_seen, last_seen, fingerprint, rule_id, cisa_kev, reachability_status
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     fid,
@@ -1591,6 +1825,10 @@ class SentinelDB:
                     f.get("cwe_id"),
                     f.get("cve_id"),
                     f.get("language") or "python",
+                    f.get("package_name"),
+                    f.get("installed_version"),
+                    f.get("fixed_version"),
+                    f.get("license"),
                     f.get("file_path") or "app.py",
                     int(f.get("line_start") or 1),
                     int(f.get("line_end") or f.get("line_start") or 1),
@@ -1609,6 +1847,8 @@ class SentinelDB:
                     now,
                     fp,
                     f.get("rule_id"),
+                    1 if f.get("cisa_kev") else 0,
+                    str(f.get("reachability_status") or "UNKNOWN").upper(),
                 ),
             )
         return self.get_finding_by_id(fid) or {"id": fid, **f}

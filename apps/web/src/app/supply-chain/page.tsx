@@ -42,6 +42,9 @@ export default function SupplyChainPage() {
   const [otelEndpoints, setOtelEndpoints] = useState("/api/v1/orders");
   const [otelPackages, setOtelPackages] = useState("requests");
   const [telemetryMsg, setTelemetryMsg] = useState<string | null>(null);
+  const [cosignImage, setCosignImage] = useState("ghcr.io/sentinel-nexus/api:2.0.0");
+  const [cosignResult, setCosignResult] = useState<Record<string, unknown> | null>(null);
+  const [slsaBundle, setSlsaBundle] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => {
     const pid = window.localStorage.getItem("nexus_project_id") || "";
@@ -95,6 +98,23 @@ export default function SupplyChainPage() {
     } catch (e) {
       setTelemetryMsg(e instanceof Error ? e.message : "Failed to push runtime telemetry");
     }
+  };
+
+  const verifyCosign = async () => {
+    const res = await apiFetch<Record<string, unknown>>("/supply-chain/cosign/verify", {
+      method: "POST",
+      body: JSON.stringify({ image_ref: cosignImage }),
+    }).catch((e) => ({ verified: false, reason: String(e) }));
+    setCosignResult(res);
+  };
+
+  const generateSignedSlsaVex = async () => {
+    const pid = window.localStorage.getItem("nexus_project_id") || undefined;
+    const res = await apiFetch<Record<string, unknown>>("/supply-chain/slsa-vex/attest", {
+      method: "POST",
+      body: JSON.stringify({ project_id: pid }),
+    }).catch((e) => ({ error: String(e) }));
+    setSlsaBundle(res);
   };
 
   const components =
@@ -238,6 +258,24 @@ export default function SupplyChainPage() {
             <pre className="rounded border border-border bg-paper p-2.5 text-[11px] font-mono overflow-x-auto max-h-40">
               {JSON.stringify(rasp || {}, null, 2)}
             </pre>
+          </div>
+
+          <div className="rounded-card border border-border bg-surface p-4 space-y-2 text-xs">
+            <h2 className="text-sm font-semibold">Sigstore Cosign &amp; Signed SLSA / OpenVEX</h2>
+            <input value={cosignImage} onChange={(e) => setCosignImage(e.target.value)} placeholder="Container image ref" className="w-full rounded border border-border bg-paper px-2 py-1 font-mono" />
+            <div className="flex gap-2">
+              <button onClick={verifyCosign} className="flex-1 py-1.5 rounded border border-border hover:bg-surface-subtle font-medium">
+                Verify Cosign Sig
+              </button>
+              <button onClick={generateSignedSlsaVex} className="flex-1 py-1.5 rounded bg-primary text-primary-ink font-medium">
+                Sign SLSA + VEX Bundle
+              </button>
+            </div>
+            {(cosignResult || slsaBundle) ? (
+              <pre className="rounded border border-border bg-paper p-2 text-[10px] font-mono overflow-x-auto max-h-40">
+                {JSON.stringify({ cosign: cosignResult, slsa_vex: slsaBundle }, null, 2)}
+              </pre>
+            ) : null}
           </div>
         </div>
       </div>
